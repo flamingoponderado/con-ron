@@ -158,6 +158,18 @@ theorem MemoOK.insert {f : Nat → Expr → Expr}
     exact ⟨e, he, hr e he⟩
   · exact hm k' r' hk'
 
+/-- con-leche: none — the `instantiateList` cache's insert (`instLCacheIns`):
+the evicted entries leave, the kept ones were already there. -/
+theorem MemoOK.cacheIns {f : Nat → Expr → Expr}
+    {tbl tbl' : Std.HashMap (EIdx × Nat) EIdx} {st : EStore} {k : EIdx × Nat}
+    {r : EIdx} (hm : MemoOK f tbl st) (hc : tbl' = instLCacheIns tbl k r)
+    (hk : (denoteE st k.1).isSome = true) (hr : RelE (f k.2) st k.1 st r) :
+    MemoOK f tbl' st := by
+  refine MemoOK.insert (tbl := tbl.filter fun k' _ => instLSlot k' != instLSlot k) ?_ hc hk hr
+  intro k' r' hk'
+  rw [Std.HashMap.getElem?_filter'] at hk'
+  exact hm k' r' (Option.eq_some_of_filter_eq_some hk')
+
 theorem MemoVOK.of_empty {α : Type} {f : Expr → α}
     {tbl : Std.HashMap EIdx α} {st : EStore} (h : tbl = ∅) :
     MemoVOK f tbl st := by

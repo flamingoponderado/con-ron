@@ -880,7 +880,7 @@ insert's spec for `instLC`, generic in the pure function (see
     ⦃fun s => s = s₀⦄ instLSet k r
     ⦃fun _u s' => s'.store = s₀.store ∧ s'.caches = s₀.caches ∧
         s'.pins = s₀.pins ∧
-        s'.memos = { s₀.memos with instLC := s₀.memos.instLC.insert k r } ∧
+        s'.memos = { s₀.memos with instLC := instLCacheIns s₀.memos.instLC k r } ∧
         MemoOK f s'.memos.instLC s'.store; ⊤⦄ := by
   dsimp only
   sym only [bridge_grind] => vcgen [instLSet] <;> finish

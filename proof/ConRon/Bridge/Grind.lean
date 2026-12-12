@@ -728,6 +728,12 @@ theorem MemoOK.insert_at {f : Nat → Expr → Expr} {tbl : Std.HashMap (EIdx ×
     MemoOK f (tbl.insert k r) st := MemoOK.insert hm rfl hk hr
 grind_pattern [bridge_grind] MemoOK.insert_at => MemoOK f (tbl.insert k r) st
 
+theorem MemoOK.cacheIns_at {f : Nat → Expr → Expr} {tbl : Std.HashMap (EIdx × Nat) EIdx}
+    {st : EStore} {k : EIdx × Nat} {r : EIdx} (hm : MemoOK f tbl st)
+    (hk : (denoteE st k.1).isSome = true) (hr : RelE (f k.2) st k.1 st r) :
+    MemoOK f (instLCacheIns tbl k r) st := MemoOK.cacheIns hm rfl hk hr
+grind_pattern [bridge_grind] MemoOK.cacheIns_at => MemoOK f (instLCacheIns tbl k r) st
+
 grind_pattern [bridge_grind] MemoOK.of_empty => MemoOK f tbl st where
   guard tbl = ∅
 

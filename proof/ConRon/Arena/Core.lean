@@ -3440,12 +3440,13 @@ substituted by `vs` (push order, the `instantiateListFast` convention) without b
 substituted term where it can avoid it: a closed term, or one whose open part is at most
 `ienvDepthMax` deep, is substituted and inferred through the knot; otherwise `let`, `λ` and
 application are walked with the substitution carried in `vs`.  Results are cached for the call,
-keyed by (term, depth, environment id), a fresh id per push.  Theorem 1:
+keyed by (term, environment id), a fresh id per push (an id also fixes the depth).  Theorem 1:
 `Bridge/Core/Walks/EnvInfer.lean` `inferEnvA_spec`. -/
 
-/-- The per-call state: the result cache, the open-depth memo, the next environment id. -/
+/-- The per-call state: the result cache (keyed by term and environment id; an id fixes its
+environment and its depth), the open-depth memo, the next environment id. -/
 structure IEnvCall where
-  cache : Std.HashMap (EIdx × Nat × Nat) EIdx := {}
+  cache : Std.HashMap (EIdx × Nat) EIdx := {}
   depth : Std.HashMap EIdx Nat := {}
   next : Nat := 1
 
@@ -3569,11 +3570,11 @@ def inferEnvA (r : CoreFnsA) :
         let res ← r.infer d ct
         pure (res, c)
       else
-        match c.cache[(t, d, eid)]? with
+        match c.cache[(t, eid)]? with
         | some x => pure (x, c)
         | none => do
           let (x, c) ← inferEnvStep r (inferEnvA r fuel) d t vs eid c
-          pure (x, { c with cache := c.cache.insert (t, d, eid) x })
+          pure (x, { c with cache := c.cache.insert (t, eid) x })
 
 /-! ### The binder telescopes
 

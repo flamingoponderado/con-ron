@@ -85,51 +85,54 @@ theorem spineNoBVar_sound {st : EStore} (hwf : StoreWF st) :
 
 variable {eager : Bool} {env : Env} {fe : IFEnv}
 
-/-- The per-call cache's invariant: every entry `(t, d, i) ↦ x` is a typing, at depth `d`, of
-`t`'s denotation under the environment `E i`; ids in use are below `next`. -/
-@[expose] def CallOK (eager : Bool) (env : Env) (st : EStore) (c : IEnvCall) (E : Nat → List Expr) : Prop :=
-  ∀ t d i x, c.cache[(t, d, i)]? = some x → i < c.next ∧
+/-- The per-call cache's invariant: every entry `(t, i) ↦ x` is a typing of
+`t`'s denotation under the environment `(E i).1`, at its depth `(E i).2`; ids in use are below
+`next`. -/
+@[expose] def CallOK (eager : Bool) (env : Env) (st : EStore) (c : IEnvCall)
+    (E : Nat → List Expr × Nat) : Prop :=
+  ∀ t i x, c.cache[(t, i)]? = some x → i < c.next ∧
     ∃ tx, denoteE st t = some tx ∧
-      SimE (ConLeche.inferTypeCore .verified eager env) d (tx.instantiateList (E i)) st x
+      SimE (ConLeche.inferTypeCore .verified eager env) (E i).2 (tx.instantiateList (E i).1) st x
 
 /-- The walk's answer. -/
 @[expose] def EnvPost (eager : Bool) (env : Env) (fe : IFEnv) (s₀ : AState) (c : IEnvCall)
-    (E : Nat → List Expr) (d : Nat) (X : Expr) (r : EIdx × IEnvCall) (s' : AState) : Prop :=
+    (E : Nat → List Expr × Nat) (d : Nat) (X : Expr) (r : EIdx × IEnvCall) (s' : AState) : Prop :=
   CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧ s'.pins = s₀.pins ∧ c.next ≤ r.2.next ∧
   ∃ E', (∀ i, i < c.next → E' i = E i) ∧ CallOK eager env s'.store r.2 E' ∧
     SimE (ConLeche.inferTypeCore .verified eager env) d X s'.store r.1
 
-theorem CallOK.ext {st st' : EStore} {c : IEnvCall} {E : Nat → List Expr}
+theorem CallOK.ext {st st' : EStore} {c : IEnvCall} {E : Nat → List Expr × Nat}
     (h : CallOK eager env st c E) (hx : Ext st st') : CallOK eager env st' c E := by
-  intro t d i x hc
-  obtain ⟨hi, tx, ht, X, hX, hw, F, hF⟩ := h t d i x hc
+  intro t i x hc
+  obtain ⟨hi, tx, ht, X, hX, hw, F, hF⟩ := h t i x hc
   exact ⟨hi, tx, denote_ext ht hx, X, denote_ext hX hx, hw, F, hF⟩
 
 /-- `E` with slot `k` set to `w`. -/
-@[expose] def updE (E : Nat → List Expr) (k : Nat) (w : List Expr) : Nat → List Expr :=
+@[expose] def updE (E : Nat → List Expr × Nat) (k : Nat) (w : List Expr × Nat) :
+    Nat → List Expr × Nat :=
   fun i => if i = k then w else E i
 
-theorem updE_ne {E : Nat → List Expr} {k i : Nat} {w : List Expr} (h : i ≠ k) :
+theorem updE_ne {E : Nat → List Expr × Nat} {k i : Nat} {w : List Expr × Nat} (h : i ≠ k) :
     updE E k w i = E i := by simp [updE, h]
 
-theorem updE_eq {E : Nat → List Expr} {k : Nat} {w : List Expr} : updE E k w k = w := by
+theorem updE_eq {E : Nat → List Expr × Nat} {k : Nat} {w : List Expr × Nat} : updE E k w k = w := by
   simp [updE]
 
-theorem CallOK.empty (st : EStore) (E : Nat → List Expr) :
+theorem CallOK.empty (st : EStore) (E : Nat → List Expr × Nat) :
     CallOK eager env st ({} : IEnvCall) E := by
-  intro t d i x hc
+  intro t i x hc
   simp at hc
 
-theorem CallOK.bump {st : EStore} {c : IEnvCall} {E : Nat → List Expr} (w : List Expr)
+theorem CallOK.bump {st : EStore} {c : IEnvCall} {E : Nat → List Expr × Nat} (w : List Expr × Nat)
     (h : CallOK eager env st c E) :
     CallOK eager env st { c with next := c.next + 1 } (updE E c.next w) := by
-  intro t d i x hc
-  obtain ⟨hi, rest⟩ := h t d i x hc
+  intro t i x hc
+  obtain ⟨hi, rest⟩ := h t i x hc
   refine ⟨by simp only at hi ⊢; omega, ?_⟩
   rw [updE_ne (by omega)]
   exact rest
 
-theorem CallOK.depth {st : EStore} {c : IEnvCall} {E : Nat → List Expr}
+theorem CallOK.depth {st : EStore} {c : IEnvCall} {E : Nat → List Expr × Nat}
     (m : Std.HashMap EIdx Nat) (h : CallOK eager env st c E) :
     CallOK eager env st { c with depth := m } E := h
 
@@ -193,9 +196,9 @@ theorem wscoped_open_consE {D : Nat} {ty body : Expr} {ws : List Expr}
 @[expose] def RecSpec (eager : Bool) (env : Env) (fe : IFEnv)
     (rec : Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall)) : Prop :=
   ∀ (s₀ : AState) (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat)
-    (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr),
+    (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr × Nat),
     CheckOK eager env fe s₀ → denoteE s₀.store t = some tx →
-    ExprOps.InstLVec s₀.store vs ws → E eid = ws → eid < c.next →
+    ExprOps.InstLVec s₀.store vs ws → E eid = (ws, d) → eid < c.next →
     CallOK eager env s₀.store c E → Expr.WScoped d (tx.instantiateList ws) →
     ⦃fun s => s = s₀⦄ rec d t vs eid c
     ⦃fun r s' => EnvPost eager env fe s₀ c E d (tx.instantiateList ws) r s'; ⊤⦄
@@ -203,7 +206,7 @@ theorem wscoped_open_consE {D : Nat} {ty body : Expr} {ws : List Expr}
 /-- Substitute and infer through the knot: the walk's leaf. -/
 theorem envLeaf_spec {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
     (s₀ : AState) (d : Nat) (t : EIdx) (vs : Array EIdx) (c : IEnvCall) (tx : Expr)
-    (ws : List Expr) (E : Nat → List Expr)
+    (ws : List Expr) (E : Nat → List Expr × Nat)
     (hok : CheckOK eager env fe s₀) (ht : denoteE s₀.store t = some tx)
     (hvec : ExprOps.InstLVec s₀.store vs ws) (hcall : CallOK eager env s₀.store c E)
     (hw : Expr.WScoped d (tx.instantiateList ws)) :
@@ -227,9 +230,9 @@ theorem inferEnvStep_spec {fuel : Nat}
     (rec : Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall))
     (hrec : RecSpec eager env fe rec)
     (s₀ : AState) (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat)
-    (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr)
+    (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr × Nat)
     (hok : CheckOK eager env fe s₀) (ht : denoteE s₀.store t = some tx)
-    (hvec : ExprOps.InstLVec s₀.store vs ws) (hE : E eid = ws) (hlt : eid < c.next)
+    (hvec : ExprOps.InstLVec s₀.store vs ws) (hE : E eid = (ws, d)) (hlt : eid < c.next)
     (hcall : CallOK eager env s₀.store c E) (hw : Expr.WScoped d (tx.instantiateList ws)) :
     ⦃fun s => s = s₀⦄ inferEnvStep (coreKnot .verified eager fe id fuel) rec d t vs eid c
     ⦃fun r s' => EnvPost eager env fe s₀ c E d (tx.instantiateList ws) r s'; ⊤⦄ := by
@@ -278,9 +281,9 @@ theorem inferEnvStep_spec {fuel : Nat}
         have hwb : Expr.WScoped d (bx.instantiateList (vx.instantiateList ws :: ws)) := by
           rw [ConLeche.Expr.instantiateList_cons]
           exact Expr.WScoped.instantiate1_gen hwl.2.1 0 hwl.2.2
-        have hE4' : E4 eid = ws := by rw [hE4 eid hlt, hE]
+        have hE4' : E4 eid = (ws, d) := by rw [hE4 eid hlt, hE]
         refine triple_mono (hrec s6 d b (vs.push v2) c4.next { c4 with next := c4.next + 1 } bx
-          _ (updE E4 c4.next (vx.instantiateList ws :: ws)) hok6 (denote_ext hbx hx06)
+          _ (updE E4 c4.next (vx.instantiateList ws :: ws, d)) hok6 (denote_ext hbx hx06)
           (InstLVec.push (hvec.ext hx06) hv2) updE_eq (by simp) ((hcall4.ext (hx5.trans hx6)).bump _)
           hwb) ?_
         rintro ⟨r7, c7⟩ s7 ⟨hok7, hx7, hp7, hnext7, E7, hE7, hcall7, X, hX, hwX, F5, hF5⟩
@@ -324,7 +327,7 @@ theorem inferEnvStep_spec {fuel : Nat}
           (Expr.fvar d (tyx.instantiateList ws) :: ws) := InstLVec.push (hvec.ext hx04) hfv
       have hwopen := wscoped_open_consE hwl.1 hwl.2
       refine triple_seq (hrec s4 (d + 1) body (vs.push fv) c.next { c with next := c.next + 1 }
-        bodyx _ (updE E c.next (Expr.fvar d (tyx.instantiateList ws) :: ws)) hok4
+        bodyx _ (updE E c.next (Expr.fvar d (tyx.instantiateList ws) :: ws, d + 1)) hok4
         (denote_ext hbody hx04) hvec4 updE_eq (by simp) ((hcall.ext hx04).bump _) hwopen) ?_
       rintro ⟨bt, c5⟩ s5 ⟨hok5, hx5, hp5, hnext5, E5, hE5, hcall5, btx, hbtx, hwbtx, F3, hF3⟩
       refine triple_seq (inferLamResult_specE s5 ty2 bt d _ btx hok5
@@ -362,7 +365,7 @@ theorem inferEnvStep_spec {fuel : Nat}
         have hwdb : Expr.WScoped d domx ∧ Expr.WScoped d bodyx := by
           simpa only [Expr.WScoped] using hwwx
         have hx02 : Ext s₀.store s2.store := hx1.trans hx2
-        have hE1' : E1 eid = ws := by rw [hE1 eid hlt, hE]
+        have hE1' : E1 eid = (ws, d) := by rw [hE1 eid hlt, hE]
         refine triple_seq (hrec s2 d a vs eid c1 ax ws E1 hok2 (denote_ext hax hx02)
           (hvec.ext hx02) hE1' (by omega) (hcall1.ext hx2) hwa.2) ?_
         rintro ⟨ta, c3⟩ s3 ⟨hok3, hx3, hp3, hnext3, E3, hE3, hcall3, tax, htax, hwtax, F3, hF3⟩
@@ -439,9 +442,9 @@ theorem inferEnvStep_spec {fuel : Nat}
 theorem inferEnvA_spec {fuel : Nat}
     (hsim : KnotSpec eager env fe fuel) :
     ∀ (n : Nat) (s₀ : AState) (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat)
-      (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr),
+      (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr × Nat),
       CheckOK eager env fe s₀ → denoteE s₀.store t = some tx →
-      ExprOps.InstLVec s₀.store vs ws → E eid = ws → eid < c.next →
+      ExprOps.InstLVec s₀.store vs ws → E eid = (ws, d) → eid < c.next →
       CallOK eager env s₀.store c E → Expr.WScoped d (tx.instantiateList ws) →
       ⦃fun s => s = s₀⦄
         inferEnvA (coreKnot .verified eager fe id fuel) n d t vs eid c
@@ -485,7 +488,7 @@ theorem inferEnvA_spec {fuel : Nat}
         · exact envLeaf_spec hsim s₀ d t vs _ tx ws E hok ht hvec (hcall.depth _) hw
         · split
           · rename_i x hx
-            obtain ⟨-, tx', ht', hsimE⟩ := hcall t d eid x hx
+            obtain ⟨-, tx', ht', hsimE⟩ := hcall t eid x hx
             rw [ht] at ht'
             cases ht'
             rw [hE] at hsimE
@@ -495,17 +498,17 @@ theorem inferEnvA_spec {fuel : Nat}
               hE hlt (hcall.depth _) hw) ?_
             rintro ⟨x, c2⟩ s2 ⟨hok2, hx2, hp2, hnext2, E2, hE2, hcall2, hsimE⟩
             refine triple_pure_post ⟨hok2, hx2, hp2, hnext2, E2, hE2, ?_, hsimE⟩
-            intro t' d' i' x' hc'
+            intro t' i' x' hc'
             rw [Std.HashMap.getElem?_insert] at hc'
             split at hc'
             · rename_i hkey
               cases hc'
-              have hk : (t, d, eid) = (t', d', i') := by simpa using hkey
+              have hk : (t, eid) = (t', i') := by simpa using hkey
               cases hk
               refine ⟨by dsimp only at hnext2 ⊢; omega, tx, denote_ext ht hx2, ?_⟩
               rw [hE2 eid hlt, hE]
               exact hsimE
-            · exact hcall2 t' d' i' x' hc'
+            · exact hcall2 t' i' x' hc'
 
 end ConRon.Bridge.Core
 

@@ -373,7 +373,7 @@ theorem inferLamsLeaf_carry {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
   unfold ConRon.Arena.inferLamsLeaf
   have hx1 : Ext s₀.store s₀.store := Ext.refl _
   have hp1 : s₀.pins = s₀.pins := rfl
-  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => ws)
+  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => (ws, d + k))
     hok ht hvec rfl (by decide) (CallOK.empty _ _) hw) ?_
   rintro ⟨bt, c'⟩ s2 ⟨hok2, hx2, hp2, -, -, -, -, btx, hbtx, -, F1, hF1⟩
   dsimp only
@@ -696,7 +696,7 @@ theorem inferPisLeaf_carry {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
   unfold ConRon.Arena.inferPisLeaf
   have hx1 : Ext s₀.store s₀.store := Ext.refl _
   have hp1 : s₀.pins = s₀.pins := rfl
-  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => ws)
+  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => (ws, d + k))
     hok ht hvec rfl (by decide) (CallOK.empty _ _) hw) ?_
   rintro ⟨bt, c'⟩ s2 ⟨hok2, hx2, hp2, -, -, -, -, btx, hbtx, hwbtx, F1, hF1⟩
   dsimp only

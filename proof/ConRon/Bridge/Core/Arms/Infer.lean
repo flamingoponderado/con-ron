@@ -629,13 +629,12 @@ theorem inferBody_letE {fe : IFEnv} {fuel : Nat}
       -- the body at the value, inferred under the environment `[w]`
       have hvec : ExprOps.InstLVec s4.store #[w] [ew] :=
         InstLVec.push (InstLVec.empty _) (denote_ext hdw hx04)
-      have hcall0 : CallOK eager env s4.store ({} : IEnvCall) (fun _ => [ew]) := by
-        intro t' d' i' x' hc
-        simp at hc
+      have hcall0 : CallOK eager env s4.store ({} : IEnvCall) (fun _ => ([ew], d)) :=
+        CallOK.empty _ _
       have hwob : Expr.WScoped d (eb.instantiateList [ew]) := by
         rw [ConLeche.instList_single]; exact Expr.WScoped.instantiate1_gen hww 0 hwb
       refine triple_seq (inferEnvA_spec hsim coreWalkFuel s4 d b #[w] 0 {} eb [ew]
-        (fun _ => [ew]) hok4 (denote_ext hdb hx04) hvec rfl (by decide) hcall0 hwob) ?_
+        (fun _ => ([ew], d)) hok4 (denote_ext hdb hx04) hvec rfl (by decide) hcall0 hwob) ?_
       rintro ⟨r, c'⟩ s6 ⟨hok6, hx6, hp6, -, -, -, -, R, hdR, hwR, F5, hF5⟩
       rw [ConLeche.instList_single] at hF5
       refine triple_pure_post ⟨hok6, hx04.trans hx6,

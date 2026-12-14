@@ -9,15 +9,15 @@ they stand for; the open-depth choice and the spine-head test steer the walk and
 -/
 module
 
-public import ConRon.Arena.EnvInfer
+public import ConRon.Arena.Core
 public import ConRon.Bridge.Core.Walks.EnvExpr
 public import ConRon.Bridge.Core.Knot
 import ConRon.Bridge.Core.Memo
-import ConRon.Bridge.Core.Walks.BinderLoop
 import ConRon.Bridge.Core.Walks.InferSpine
 import ConRon.Bridge.Core.Walks.Proj
 import ConRon.Bridge.Core.Walks.Spine
-import ConRon.Bridge.Core.Arms.InferIO
+import ConRon.Bridge.ExprOps.Owed
+import ConRon.Bridge.Core.Walks.FvarB
 import ConRon.Bridge.Specs
 public import ConRon.Bridge.ExprOps.Subst
 import ConRon.Bridge.GrindAttr
@@ -115,6 +115,11 @@ theorem updE_ne {E : Nat → List Expr} {k i : Nat} {w : List Expr} (h : i ≠ k
 theorem updE_eq {E : Nat → List Expr} {k : Nat} {w : List Expr} : updE E k w k = w := by
   simp [updE]
 
+theorem CallOK.empty (st : EStore) (E : Nat → List Expr) :
+    CallOK eager env st ({} : IEnvCall) E := by
+  intro t d i x hc
+  simp at hc
+
 theorem CallOK.bump {st : EStore} {c : IEnvCall} {E : Nat → List Expr} (w : List Expr)
     (h : CallOK eager env st c E) :
     CallOK eager env st { c with next := c.next + 1 } (updE E c.next w) := by
@@ -131,6 +136,58 @@ theorem CallOK.depth {st : EStore} {c : IEnvCall} {E : Nat → List Expr}
 theorem get_triple (s₀ : AState) :
     ⦃fun s => s = s₀⦄ (get : AM AState) ⦃fun r s => r = s₀ ∧ s = s₀; ⊤⦄ := by
   vcgen
+
+/-- `inferLamResult` (as `Arms/InferIO.lean`'s `inferLamResult_spec`, which this module cannot
+import: `Arms/Infer.lean` imports this one). -/
+theorem inferLamResult_specE (s₀ : AState) (ty bt : EIdx) (d : Nat)
+    (et vbt : Expr) (hok : CheckOK eager env fe s₀)
+    (hdt : denoteE s₀.store ty = some et) (hdb : denoteE s₀.store bt = some vbt) :
+    ⦃fun s => s = s₀⦄ inferLamResult ty bt d
+    ⦃fun r s' => CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧
+        s'.pins = s₀.pins ∧
+        denoteE s'.store r = some (.forallE et (vbt.abstract1 d)); ⊤⦄ := by
+  unfold inferLamResult
+  refine triple_seq (ExprOps.abstract1Fast_spec fvarBSpec coreWalkFuel s₀ bt d 0
+    hok.state (by rw [hdb]; rfl)) ?_
+  rintro ab s1 ⟨hso1, hx1, hc1, hp1, _, hrel⟩
+  have hok1 := hok.mono hso1 hx1 hc1 hp1
+  have hdab : denoteE s1.store ab = some (vbt.abstract1 d 0) := hrel vbt hdb
+  have hdt1 := denote_ext hdt hx1
+  refine triple_mono (internForallEE_spec s1 ty ab hok1.state.wf
+    (by rw [hdt1]; rfl) (by rw [hdab]; rfl)) ?_
+  rintro r s2 ⟨hwf2, hx2, _, _, _, hc2, hp2, _, hd2⟩
+  refine ⟨hok1.mono ⟨hwf2⟩ hx2 hc2 hp2, hx1.trans hx2, hp2.trans hp1, ?_⟩
+  rw [hd2]
+  simp [denoteEView, denote_ext hdt1 hx2, denote_ext hdab hx2]
+
+/-- A `sort`-tagged handle denotes a sort (`BinderLoop.lean`'s `denote_sort_of_tag`, which this
+module cannot import: `BinderLoop.lean` imports this one). -/
+theorem denote_sort_of_tagE {st : EStore} (hwf : StoreWF st) {w : EIdx}
+    {wx : Expr} (hd : denoteE st w = some wx)
+    (ht : (w.tag == ETag.sort) = true) : ∃ l, wx = .sort l := by
+  obtain ⟨v, hv⟩ := denoteE_view hd
+  have htg := EStore.tagOf_of_view hv
+  have ht' : w.tag = ETag.sort := by simpa using ht
+  cases v
+  case sort u =>
+    obtain ⟨l, rfl, _⟩ := denote_sort_inv hwf hv hd
+    exact ⟨l, rfl⟩
+  all_goals
+    exfalso
+    rw [ht'] at htg
+    simp [ENodeView.tagOf, ETag.proj, ETag.app, ETag.bvar, ETag.fvar,
+      ETag.sort, ETag.const, ETag.lam, ETag.forallE, ETag.letE,
+      ETag.lit] at htg
+
+/-- Opening a binder's body at the next free variable keeps it scoped one level deeper
+(`BinderLoop.lean`'s `wscoped_open_cons`). -/
+theorem wscoped_open_consE {D : Nat} {ty body : Expr} {ws : List Expr}
+    (hty : Expr.WScoped D (ty.instantiateList ws))
+    (hbody : Expr.WScoped D (body.instantiateList ws 1)) :
+    Expr.WScoped (D + 1)
+      (body.instantiateList (Expr.fvar D (ty.instantiateList ws) :: ws)) := by
+  rw [ConLeche.Expr.instantiateList_cons]
+  exact Expr.WScoped.instantiate1 hty 0 hbody
 
 /-- The recursive call's contract. -/
 @[expose] def RecSpec (eager : Bool) (env : Env) (fe : IFEnv)
@@ -165,7 +222,7 @@ theorem envLeaf_spec {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
   refine triple_pure_post ⟨hok2, hx1.trans hx2, hp2.trans hp1, Nat.le_refl _, E,
     fun _ _ => rfl, (hcall.ext hx1).ext hx2, hsimE⟩
 
-theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
+theorem inferEnvStep_spec {fuel : Nat}
     (hsim : KnotSpec eager env fe fuel)
     (rec : Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall))
     (hrec : RecSpec eager env fe rec)
@@ -174,7 +231,7 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
     (hok : CheckOK eager env fe s₀) (ht : denoteE s₀.store t = some tx)
     (hvec : ExprOps.InstLVec s₀.store vs ws) (hE : E eid = ws) (hlt : eid < c.next)
     (hcall : CallOK eager env s₀.store c E) (hw : Expr.WScoped d (tx.instantiateList ws)) :
-    ⦃fun s => s = s₀⦄ inferEnvStep (coreKnot .verified eager fe id fuel) fe rec d t vs eid c
+    ⦃fun s => s = s₀⦄ inferEnvStep (coreKnot .verified eager fe id fuel) rec d t vs eid c
     ⦃fun r s' => EnvPost eager env fe s₀ c E d (tx.instantiateList ws) r s'; ⊤⦄ := by
   have hwf := hok.state.wf
   unfold inferEnvStep
@@ -194,46 +251,50 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
     have hty2 : denoteE s1.store ty2 = some (tyx.instantiateList ws) := hrel1 _ hty
     refine triple_seq (hsim.infer s1 d ty2 _ hok1 hty2 hwl.1) ?_
     rintro tty s2 ⟨hok2, hx2, hp2, ttyx, httyx, hwttyx, F1, hF1⟩
-    refine triple_seq (ensureSortK_spec hsim s2 d tty ttyx hok2 httyx hwttyx) ?_
-    rintro u s3 ⟨hok3, hx3, hp3, l, -, F2, hF2⟩
-    have hx03 : Ext s₀.store s3.store := hx1.trans (hx2.trans hx3)
-    refine triple_seq (hrec s3 d v vs eid c vx ws E hok3 (denote_ext hvx hx03) (hvec.ext hx03)
-      hE hlt (hcall.ext hx03) hwl.2.1) ?_
-    rintro ⟨tv, c4⟩ s4 ⟨hok4, hx4, hp4, hnext4, E4, hE4, hcall4, tvx, htvx, hwtvx, F3, hF3⟩
-    have hty4 := denote_ext hty2 (hx2.trans (hx3.trans hx4))
-    refine triple_seq (hsim.defeq s4 d tv ty2 tvx _ hok4 htvx hty4 hwtvx hwl.1) ?_
-    rintro ok s5 ⟨hok5, hx5, hp5, F4, hF4⟩
+    refine triple_seq (hsim.whnf s2 d tty ttyx hok2 httyx hwttyx) ?_
+    rintro wsrt s3 ⟨hok3, hx3, hp3, wsx, hwsx, -, F2, hF2⟩
     split
+    · rename_i hsort
+      obtain ⟨l, rfl⟩ := denote_sort_of_tagE hok3.state.wf hwsx hsort
+      have hx03 : Ext s₀.store s3.store := hx1.trans (hx2.trans hx3)
+      refine triple_seq (hrec s3 d v vs eid c vx ws E hok3 (denote_ext hvx hx03) (hvec.ext hx03)
+        hE hlt (hcall.ext hx03) hwl.2.1) ?_
+      rintro ⟨tv, c4⟩ s4 ⟨hok4, hx4, hp4, hnext4, E4, hE4, hcall4, tvx, htvx, hwtvx, F3, hF3⟩
+      have hty4 := denote_ext hty2 (hx2.trans (hx3.trans hx4))
+      refine triple_seq (hsim.defeq s4 d tv ty2 tvx _ hok4 htvx hty4 hwtvx hwl.1) ?_
+      rintro ok s5 ⟨hok5, hx5, hp5, F4, hF4⟩
+      split
+      · exact triple_fail
+      · rename_i hb
+        have hb' : ok = true := by simpa using hb
+        subst hb'
+        have hx05 : Ext s₀.store s5.store := hx03.trans (hx4.trans hx5)
+        refine triple_seq (ExprOps.instantiateListFast_spec coreWalkFuel s5 v vs 0 ws hok5.state
+          (hvec.ext hx05) (by rw [denote_ext hvx hx05]; rfl)) ?_
+        rintro v2 s6 ⟨hst6, hx6, hc6, hp6, -, hrel6⟩
+        have hok6 := hok5.mono hst6 hx6 hc6 hp6
+        have hv2 : denoteE s6.store v2 = some (vx.instantiateList ws) := hrel6 _ (denote_ext hvx hx05)
+        have hx06 : Ext s₀.store s6.store := hx05.trans hx6
+        have hwb : Expr.WScoped d (bx.instantiateList (vx.instantiateList ws :: ws)) := by
+          rw [ConLeche.Expr.instantiateList_cons]
+          exact Expr.WScoped.instantiate1_gen hwl.2.1 0 hwl.2.2
+        have hE4' : E4 eid = ws := by rw [hE4 eid hlt, hE]
+        refine triple_mono (hrec s6 d b (vs.push v2) c4.next { c4 with next := c4.next + 1 } bx
+          _ (updE E4 c4.next (vx.instantiateList ws :: ws)) hok6 (denote_ext hbx hx06)
+          (InstLVec.push (hvec.ext hx06) hv2) updE_eq (by simp) ((hcall4.ext (hx5.trans hx6)).bump _)
+          hwb) ?_
+        rintro ⟨r7, c7⟩ s7 ⟨hok7, hx7, hp7, hnext7, E7, hE7, hcall7, X, hX, hwX, F5, hF5⟩
+        dsimp only at hnext4 hnext7 hE7
+        have hT := infEnv_letE' (mode := .verified) (eager := eager) (F := max F1 (max F2 F4))
+          (ConLeche.inferTypeCore_mono (by omega) hF1)
+          (ConLeche.whnf_mono (by omega) hF2) hF3
+          (ConLeche.isDefEqCore_mono (by omega) hF4) hF5
+        obtain ⟨G, hG⟩ := hT
+        refine ⟨hok7, hx06.trans hx7, by rw [hp7, hp6, hp5, hp4, hp3, hp2, hp1],
+          by dsimp only; omega, E7, ?_, hcall7, X, hX, hwX, G, hG⟩
+        intro i hi
+        rw [hE7 i (by omega), updE_ne (by omega), hE4 i hi]
     · exact triple_fail
-    · rename_i hb
-      have hb' : ok = true := by simpa using hb
-      subst hb'
-      have hx05 : Ext s₀.store s5.store := hx03.trans (hx4.trans hx5)
-      refine triple_seq (ExprOps.instantiateListFast_spec coreWalkFuel s5 v vs 0 ws hok5.state
-        (hvec.ext hx05) (by rw [denote_ext hvx hx05]; rfl)) ?_
-      rintro v2 s6 ⟨hst6, hx6, hc6, hp6, -, hrel6⟩
-      have hok6 := hok5.mono hst6 hx6 hc6 hp6
-      have hv2 : denoteE s6.store v2 = some (vx.instantiateList ws) := hrel6 _ (denote_ext hvx hx05)
-      have hx06 : Ext s₀.store s6.store := hx05.trans hx6
-      have hwb : Expr.WScoped d (bx.instantiateList (vx.instantiateList ws :: ws)) := by
-        rw [ConLeche.Expr.instantiateList_cons]
-        exact Expr.WScoped.instantiate1_gen hwl.2.1 0 hwl.2.2
-      have hE4' : E4 eid = ws := by rw [hE4 eid hlt, hE]
-      refine triple_mono (hrec s6 d b (vs.push v2) c4.next { c4 with next := c4.next + 1 } bx
-        _ (updE E4 c4.next (vx.instantiateList ws :: ws)) hok6 (denote_ext hbx hx06)
-        (InstLVec.push (hvec.ext hx06) hv2) updE_eq (by simp) ((hcall4.ext (hx5.trans hx6)).bump _)
-        hwb) ?_
-      rintro ⟨r7, c7⟩ s7 ⟨hok7, hx7, hp7, hnext7, E7, hE7, hcall7, X, hX, hwX, F5, hF5⟩
-      dsimp only at hnext4 hnext7 hE7
-      have hT := infEnv_letE' (mode := .verified) (eager := eager) (F := max F1 (max F2 F4))
-        (ConLeche.inferTypeCore_mono (by omega) hF1)
-        (ConLeche.whnf_mono (by omega) hF2) hF3
-        (ConLeche.isDefEqCore_mono (by omega) hF4) hF5
-      obtain ⟨G, hG⟩ := hT
-      refine ⟨hok7, hx06.trans hx7, by rw [hp7, hp6, hp5, hp4, hp3, hp2, hp1],
-        by dsimp only; omega, E7, ?_, hcall7, X, hX, hwX, G, hG⟩
-      intro i hi
-      rw [hE7 i (by omega), updE_ne (by omega), hE4 i hi]
   · -- λ
     rename_i ty body
     obtain ⟨tyx, bodyx, rfl, hty, hbody⟩ := denote_lam_inv hwf hv ht
@@ -250,7 +311,7 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
     rintro w s3 ⟨hok3, hx3, hp3, wx, hwx, -, F2, hF2⟩
     split
     · rename_i hsort
-      obtain ⟨u, rfl⟩ := denote_sort_of_tag hok3.state.wf hwx hsort
+      obtain ⟨u, rfl⟩ := denote_sort_of_tagE hok3.state.wf hwx hsort
       have hx13 := hx2.trans hx3
       have hty3 := denote_ext hty2 hx13
       refine triple_seq (internFVarE_spec s3 d ty2 hok3.state.wf (by rw [hty3]; rfl)) ?_
@@ -261,12 +322,12 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
       have hx04 : Ext s₀.store s4.store := (hx1.trans hx13).trans hx4
       have hvec4 : ExprOps.InstLVec s4.store (vs.push fv)
           (Expr.fvar d (tyx.instantiateList ws) :: ws) := InstLVec.push (hvec.ext hx04) hfv
-      have hwopen := wscoped_open_cons hwl.1 hwl.2
+      have hwopen := wscoped_open_consE hwl.1 hwl.2
       refine triple_seq (hrec s4 (d + 1) body (vs.push fv) c.next { c with next := c.next + 1 }
         bodyx _ (updE E c.next (Expr.fvar d (tyx.instantiateList ws) :: ws)) hok4
         (denote_ext hbody hx04) hvec4 updE_eq (by simp) ((hcall.ext hx04).bump _) hwopen) ?_
       rintro ⟨bt, c5⟩ s5 ⟨hok5, hx5, hp5, hnext5, E5, hE5, hcall5, btx, hbtx, hwbtx, F3, hF3⟩
-      refine triple_seq (inferLamResult_spec s5 ty2 bt d _ btx hok5
+      refine triple_seq (inferLamResult_specE s5 ty2 bt d _ btx hok5
         (denote_ext hty2 (hx13.trans (hx4.trans hx5))) hbtx) ?_
       rintro res s6 ⟨hok6, hx6, hp6, hres⟩
       obtain ⟨G, hG⟩ := infEnv_lam (mode := .verified) (eager := eager) (F := max F1 F2)
@@ -274,7 +335,7 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
         (ConLeche.whnf_mono (Nat.le_max_right _ _) hF2) hF3
       refine triple_pure_post ⟨hok6, hx04.trans (hx5.trans hx6),
         by rw [hp6, hp5, hp4, hp3, hp2, hp1], by simp only at hnext5 ⊢; omega, E5, ?_,
-        hcall5.ext hx6, _, hres, ConLeche.inferTypeCore_WScoped henv G hG hw, G, hG⟩
+        hcall5.ext hx6, _, hres, by unfold Expr.WScoped; exact ⟨hwl.1, ConLeche.WScoped.abstract1 0 hwbtx⟩, G, hG⟩
       intro i hi
       rw [hE5 i (by simp only; omega), updE_ne (by omega)]
     · exact triple_fail
@@ -341,7 +402,8 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
             have hb' : ok = true := by simpa using hb
             subst hb'
             obtain ⟨G, hG⟩ := hT (ConLeche.isDefEqCore_mono (Nat.le_max_right _ _) hF4)
-            have hwG := ConLeche.inferTypeCore_WScoped henv G hG hw
+            have hwG : Expr.WScoped d (bodyx.instantiate1 (ax.instantiateList ws)) :=
+              Expr.WScoped.instantiate1_gen hwa.2 0 hwdb.2
             have hagree : ∀ i, i < c.next → E3 i = E i := by
               intro i hi; rw [hE3 i (by omega), hE1 i hi]
             refine triple_seq (instListCutoff_spec s5 body 0) ?_
@@ -374,7 +436,7 @@ theorem inferEnvStep_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
     · exact triple_fail
   · exact envLeaf_spec hsim s₀ d t vs c tx ws E hok ht hvec hcall hw
 
-theorem inferEnvA_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
+theorem inferEnvA_spec {fuel : Nat}
     (hsim : KnotSpec eager env fe fuel) :
     ∀ (n : Nat) (s₀ : AState) (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat)
       (c : IEnvCall) (tx : Expr) (ws : List Expr) (E : Nat → List Expr),
@@ -382,7 +444,7 @@ theorem inferEnvA_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
       ExprOps.InstLVec s₀.store vs ws → E eid = ws → eid < c.next →
       CallOK eager env s₀.store c E → Expr.WScoped d (tx.instantiateList ws) →
       ⦃fun s => s = s₀⦄
-        inferEnvA (coreKnot .verified eager fe id fuel) fe n d t vs eid c
+        inferEnvA (coreKnot .verified eager fe id fuel) n d t vs eid c
       ⦃fun r s' => EnvPost eager env fe s₀ c E d (tx.instantiateList ws) r s'; ⊤⦄ := by
   intro n
   induction n with
@@ -429,7 +491,7 @@ theorem inferEnvA_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
             rw [hE] at hsimE
             exact triple_pure_post ⟨hok, Ext.refl _, rfl, Nat.le_refl _, E, fun _ _ => rfl,
               hcall.depth _, hsimE⟩
-          · refine triple_seq (inferEnvStep_spec henv hsim _ ih s₀ d t vs eid _ tx ws E hok ht hvec
+          · refine triple_seq (inferEnvStep_spec hsim _ ih s₀ d t vs eid _ tx ws E hok ht hvec
               hE hlt (hcall.depth _) hw) ?_
             rintro ⟨x, c2⟩ s2 ⟨hok2, hx2, hp2, hnext2, E2, hE2, hcall2, hsimE⟩
             refine triple_pure_post ⟨hok2, hx2, hp2, hnext2, E2, hE2, ?_, hsimE⟩

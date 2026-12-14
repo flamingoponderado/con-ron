@@ -42,6 +42,7 @@ import ConRon.Bridge.Core.Walks.StrLit
 public import ConRon.Bridge.Core.Walks.ProjGuard
 import ConRon.Bridge.Core.Walks.InferSpine
 import ConRon.Bridge.Core.Walks.BinderLoop
+import ConRon.Bridge.Core.Walks.EnvInfer
 import ConRon.Bridge.Core.EnsureSort
 public import ConRon.Bridge.Grind
 import ConRon.Bridge.Core.Walks.Spine
@@ -625,16 +626,20 @@ theorem inferBody_letE {fe : IFEnv} {fuel : Nat}
     | false => exact triple_fail
     | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ite_false]
-      -- the body at the value
-      refine triple_seq (instantiate1Fast_ok_spec s4 b w eb ew hok4
-        (denote_ext hdb hx04) (denote_ext hdw hx04)) ?_
-      rintro ob s5 ⟨hok5, hx5, hp5, hdob⟩
-      have hx05 : Ext s₀.store s5.store := hx04.trans hx5
-      refine triple_mono (hsim.infer s5 d ob (eb.instantiate1 ew) hok5 hdob
-        (Expr.WScoped.instantiate1_gen hww 0 hwb)) ?_
-      rintro r s6 ⟨hok6, hx6, hp6, R, hdR, hwR, F5, hF5⟩
-      refine ⟨hok6, hx05.trans hx6,
-        by rw [hp6, hp5, hp4, hp3, hp2, hp1], R, hdR, hwR,
+      -- the body at the value, inferred under the environment `[w]`
+      have hvec : ExprOps.InstLVec s4.store #[w] [ew] :=
+        InstLVec.push (InstLVec.empty _) (denote_ext hdw hx04)
+      have hcall0 : CallOK eager env s4.store ({} : IEnvCall) (fun _ => [ew]) := by
+        intro t' d' i' x' hc
+        simp at hc
+      have hwob : Expr.WScoped d (eb.instantiateList [ew]) := by
+        rw [ConLeche.instList_single]; exact Expr.WScoped.instantiate1_gen hww 0 hwb
+      refine triple_seq (inferEnvA_spec hsim coreWalkFuel s4 d b #[w] 0 {} eb [ew]
+        (fun _ => [ew]) hok4 (denote_ext hdb hx04) hvec rfl (by decide) hcall0 hwob) ?_
+      rintro ⟨r, c'⟩ s6 ⟨hok6, hx6, hp6, -, -, -, -, R, hdR, hwR, F5, hF5⟩
+      rw [ConLeche.instList_single] at hF5
+      refine triple_pure_post ⟨hok6, hx04.trans hx6,
+        by rw [hp6, hp4, hp3, hp2, hp1], R, hdR, hwR,
         max F1 (max F2 (max F3 (max F4 F5))) + 1, ?_⟩
       exact infer_letE
         (ConLeche.inferTypeCore_mono (by omega) hF1)

@@ -38,6 +38,7 @@ import ConRon.Bridge.Core.Walks.FvarB
 public import ConLeche.Verify.BinderLoop
 public import ConRon.Bridge.ExprOps.Abs
 public import ConRon.Bridge.Core.Knot
+import ConRon.Bridge.Core.Walks.EnvInfer
 import ConRon.Bridge.Specs
 import ConRon.Bridge.GrindAttr
 
@@ -370,15 +371,12 @@ theorem inferLamsLeaf_carry {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
         ∃ F, ConLeche.inferLamsLeaf (ConLeche.pureFns .verified eager env F) d tx k
           ws stkx = .ok v; ⊤⦄ := by
   unfold ConRon.Arena.inferLamsLeaf
-  -- stage 1: the residual, opened in bulk
-  refine triple_seq (ExprOps.instantiateListFast_spec coreWalkFuel s₀ t fvs 0 ws
-    hok.state hvec (by rw [ht]; rfl)) ?_
-  rintro ob s1 ⟨hs1, hx1, hc1, hp1, -, hrel1⟩
-  have hok1 := hok.mono hs1 hx1 hc1 hp1
-  have hob : denoteE s1.store ob = some (tx.instantiateList ws) := hrel1 _ ht
-  -- stage 2: its type
-  refine triple_seq (hsim.infer s1 (d + k) ob _ hok1 hob hw) ?_
-  rintro bt s2 ⟨hok2, hx2, hp2, btx, hbtx, -, F1, hF1⟩
+  have hx1 : Ext s₀.store s₀.store := Ext.refl _
+  have hp1 : s₀.pins = s₀.pins := rfl
+  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => ws)
+    hok ht hvec rfl (by decide) (CallOK.empty _ _) hw) ?_
+  rintro ⟨bt, c'⟩ s2 ⟨hok2, hx2, hp2, -, -, -, -, btx, hbtx, -, F1, hF1⟩
+  dsimp only
   have hx02 := hx1.trans hx2
   -- stage 3: closed over the opened variables
   refine triple_seq (ExprOps.abstractRangeFast_spec fvarBSpec coreWalkFuel s2 bt
@@ -696,13 +694,12 @@ theorem inferPisLeaf_carry {fuel : Nat} (hsim : KnotSpec eager env fe fuel)
         ∃ F, ConLeche.inferPisLeaf (ConLeche.pureFns .verified eager env F) d tx k
           ws stkx = .ok v; ⊤⦄ := by
   unfold ConRon.Arena.inferPisLeaf
-  refine triple_seq (ExprOps.instantiateListFast_spec coreWalkFuel s₀ t fvs 0 ws
-    hok.state hvec (by rw [ht]; rfl)) ?_
-  rintro ob s1 ⟨hs1, hx1, hc1, hp1, -, hrel1⟩
-  have hok1 := hok.mono hs1 hx1 hc1 hp1
-  have hob : denoteE s1.store ob = some (tx.instantiateList ws) := hrel1 _ ht
-  refine triple_seq (hsim.infer s1 (d + k) ob _ hok1 hob hw) ?_
-  rintro bt s2 ⟨hok2, hx2, hp2, btx, hbtx, hwbtx, F1, hF1⟩
+  have hx1 : Ext s₀.store s₀.store := Ext.refl _
+  have hp1 : s₀.pins = s₀.pins := rfl
+  refine triple_seq (inferEnvA_spec hsim coreWalkFuel s₀ (d + k) t fvs 0 {} tx ws (fun _ => ws)
+    hok ht hvec rfl (by decide) (CallOK.empty _ _) hw) ?_
+  rintro ⟨bt, c'⟩ s2 ⟨hok2, hx2, hp2, -, -, -, -, btx, hbtx, hwbtx, F1, hF1⟩
+  dsimp only
   refine triple_seq (ensureSortK_spec hsim s2 (d + k) bt btx hok2 hbtx hwbtx) ?_
   rintro v s3 ⟨hok3, hx3, hp3, vx, hvx, F2, hF2⟩
   have hx03 := hx1.trans (hx2.trans hx3)

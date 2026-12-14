@@ -19,9 +19,11 @@ module
 
 public import ConRon.Arena.Core
 
-public section
+@[expose] public section
 
 namespace ConRon.Arena
+
+open ConLeche
 
 /-- The per-call state: the result cache, the open-depth memo, the next environment id. -/
 structure IEnvCall where
@@ -32,99 +34,125 @@ structure IEnvCall where
 /-- Terms whose open part is at most this deep are substituted (the old path). -/
 def ienvDepthMax : Nat := 128
 
-/-- The depth of `t`'s open part (0 for a closed term), memoized for the call.  Reads only. -/
-def ienvOpenDepth : Nat → EIdx → IEnvCall → AM (Nat × IEnvCall)
-  | 0, _, c => pure (ienvDepthMax + 1, c)
-  | fuel + 1, t, c => do
-    if ← instListCutoff t 0 then pure (0, c)
-    else
-      match c.depth[t]? with
-      | some v => pure (v, c)
-      | none => do
-        let kids : List EIdx ← match ← view t with
-          | .app f a => pure [f, a]
-          | .lam ty b => pure [ty, b]
-          | .forallE ty b => pure [ty, b]
-          | .letE ty v b => pure [ty, v, b]
-          | .proj _ _ e => pure [e]
-          | _ => pure []
-        let (m, c) ← kids.foldlM (fun (acc : Nat × IEnvCall) k => do
-            let (dk, c') ← ienvOpenDepth fuel k acc.2
-            pure (max acc.1 dk, c')) (0, c)
-        pure (m + 1, { c with depth := c.depth.insert t (m + 1) })
+/-- `instListCutoff h 0`, read off a store: `h` denotes a term with no loose bound variable. -/
+def closedIn (st : EStore) (h : EIdx) : Bool :=
+  let bRaw := (bvarOfData (st.derived h)).toNat
+  bRaw < satRange && bRaw ≤ 0
 
-/-- The head of an application spine. -/
-def spineHead : Nat → EIdx → AM EIdx
-  | 0, h => pure h
-  | fuel + 1, h => do
-    if h.tag == ETag.app then
-      match ← viewApp h with
-      | none => pure h
-      | some (g, _) => spineHead fuel g
-    else pure h
+/-- The depth of `t`'s open part (0 for a closed term), memoized in `m`.  A pure function of the
+store: it only steers the choice between the two paths, so nothing about it needs proof. -/
+def ienvOpenDepth (st : EStore) : Nat → EIdx → Std.HashMap EIdx Nat → Nat × Std.HashMap EIdx Nat
+  | 0, _, m => (ienvDepthMax + 1, m)
+  | fuel + 1, t, m =>
+    if closedIn st t then (0, m)
+    else
+      match m[t]? with
+      | some v => (v, m)
+      | none =>
+        let kids : List EIdx := match st.view t with
+          | some (.app f a) => [f, a]
+          | some (.lam ty b) => [ty, b]
+          | some (.forallE ty b) => [ty, b]
+          | some (.letE ty v b) => [ty, v, b]
+          | some (.proj _ _ e) => [e]
+          | _ => []
+        let (k, m) := kids.foldl (fun (acc : Nat × Std.HashMap EIdx Nat) x =>
+            if acc.1 > ienvDepthMax then acc
+            else
+              let (dk, m') := ienvOpenDepth st fuel x acc.2
+              (max acc.1 dk, m')) (0, m)
+        (k + 1, m.insert t (k + 1))
+
+/-- Is the head of `h`'s application spine certainly not a bound variable?  (`false` when unsure.) -/
+def spineNoBVar (st : EStore) : Nat → EIdx → Bool
+  | 0, _ => false
+  | fuel + 1, h =>
+    match st.view h with
+    | some (.app g _) => spineNoBVar st fuel g
+    | some (.bvar _) => false
+    | some _ => true
+    | none => false
+
+/-- The argument `defeqArg` reads (only for its `eagerReduce _ _` shape): the open argument when
+its spine head is certainly not a bound variable, the substituted one otherwise. -/
+def envArgChk (a : EIdx) (vs : Array EIdx) : AM EIdx := do
+  if spineNoBVar (← get).store coreWalkFuel a then pure a
+  else instantiateListFast coreWalkFuel a vs 0
+
+/-- One node of the walk under an environment, with the recursive call `rec` as a parameter:
+`let`, `λ` and application are walked, anything else is substituted and inferred through the
+knot. -/
+def inferEnvStep (r : CoreFnsA) (fe : IFEnv)
+    (rec : Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall))
+    (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat) (c : IEnvCall) :
+    AM (EIdx × IEnvCall) := do
+  match ← view t with
+  | .letE ty v b => do
+    let ty2 ← instantiateListFast coreWalkFuel ty vs 0
+    let tty ← r.infer d ty2
+    let _ ← ensureSort r fe d tty
+    let (tv, c) ← rec d v vs eid c
+    if !(← r.defeq d tv ty2) then fail (.invalid "let value type mismatch")
+    else do
+      let v2 ← instantiateListFast coreWalkFuel v vs 0
+      rec d b (vs.push v2) c.next { c with next := c.next + 1 }
+  | .lam ty body => do
+    let ty2 ← instantiateListFast coreWalkFuel ty vs 0
+    let tty ← r.infer d ty2
+    let w ← r.whnf d tty
+    if w.tag == ETag.sort then do
+      let fv ← internFVarE d ty2
+      let (bt, c) ← rec (d + 1) body (vs.push fv) c.next { c with next := c.next + 1 }
+      let res ← inferLamResult ty2 bt d
+      pure (res, c)
+    else fail (.invalid "expected a sort")
+  | .app f a => do
+    let (tf, c) ← rec d f vs eid c
+    let w ← r.whnf d tf
+    if w.tag == ETag.forallE then
+      match ← viewBind w with
+      | none => failDanglingE
+      | some (dom, body) => do
+        let (ta, c) ← rec d a vs eid c
+        -- `defeqArg` reads only whether the argument is an `eagerReduce _ _` application: the
+        -- open argument answers the same when its spine head is not a bound variable
+        let aChk ← envArgChk a vs
+        if !(← defeqArg r d aChk ta dom) then fail (.invalid "application type mismatch")
+        else if ← instListCutoff body 0 then pure (body, c)
+        else do
+          let ac ← instantiateListFast coreWalkFuel a vs 0
+          let res ← instantiate1Fast coreWalkFuel body ac 0
+          pure (res, c)
+    else fail (.invalid "function expected")
+  | _ => do
+    let ct ← instantiateListFast coreWalkFuel t vs 0
+    let res ← r.infer d ct
+    pure (res, c)
 
 /-- Inference under an environment. -/
 def inferEnvA (r : CoreFnsA) (fe : IFEnv) :
     Nat → Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall)
   | 0, _, _, _, _, _ => fail (.internal "fuel exhausted: inferEnv")
   | fuel + 1, d, t, vs, eid, c => do
-    if vs.size == 0 then pure (← r.infer d t, c)
-    else if ← instListCutoff t 0 then pure (← r.infer d t, c)
+    if vs.size == 0 then
+      let res ← r.infer d t
+      pure (res, c)
+    else if ← instListCutoff t 0 then
+      let res ← r.infer d t
+      pure (res, c)
     else do
-      let (od, c) ← ienvOpenDepth coreWalkFuel t c
+      let s ← get
+      let od := (ienvOpenDepth s.store coreWalkFuel t c.depth).1
+      let c := { c with depth := (ienvOpenDepth s.store coreWalkFuel t c.depth).2 }
       if od ≤ ienvDepthMax then do
         let ct ← instantiateListFast coreWalkFuel t vs 0
-        pure (← r.infer d ct, c)
+        let res ← r.infer d ct
+        pure (res, c)
       else
         match c.cache[(t, d, eid)]? with
         | some x => pure (x, c)
         | none => do
-          let (x, c) ← match ← view t with
-            | .letE ty v b => do
-              let ty2 ← instantiateListFast coreWalkFuel ty vs 0
-              let tty ← r.infer d ty2
-              let _ ← ensureSort r fe d tty
-              let (tv, c) ← inferEnvA r fe fuel d v vs eid c
-              if !(← r.defeq d tv ty2) then fail (.invalid "let value type mismatch")
-              else do
-                let v2 ← instantiateListFast coreWalkFuel v vs 0
-                let id := c.next
-                inferEnvA r fe fuel d b (vs.push v2) id { c with next := id + 1 }
-            | .lam ty body => do
-              let ty2 ← instantiateListFast coreWalkFuel ty vs 0
-              let tty ← r.infer d ty2
-              let w ← r.whnf d tty
-              if w.tag == ETag.sort then do
-                let fv ← internFVarE d ty2
-                let id := c.next
-                let (bt, c) ← inferEnvA r fe fuel (d + 1) body (vs.push fv) id
-                  { c with next := id + 1 }
-                pure (← inferLamResult ty2 bt d, c)
-              else fail (.invalid "expected a sort")
-            | .app f a => do
-              let (tf, c) ← inferEnvA r fe fuel d f vs eid c
-              let w ← r.whnf d tf
-              if w.tag == ETag.forallE then
-                match ← viewBind w with
-                | none => failDanglingE
-                | some (dom, body) => do
-                  let (ta, c) ← inferEnvA r fe fuel d a vs eid c
-                  -- `defeqArg` reads only whether the argument is an `eagerReduce _ _`
-                  -- application: the open argument answers the same unless its spine head is a
-                  -- bound variable
-                  let hd ← spineHead coreWalkFuel a
-                  let aChk ← if hd.tag == ETag.bvar then instantiateListFast coreWalkFuel a vs 0
-                    else pure a
-                  if !(← defeqArg r d aChk ta dom) then
-                    fail (.invalid "application type mismatch")
-                  else if ← instListCutoff body 0 then pure (body, c)
-                  else do
-                    let ac ← instantiateListFast coreWalkFuel a vs 0
-                    pure (← instantiate1Fast coreWalkFuel body ac 0, c)
-              else fail (.invalid "function expected")
-            | _ => do
-              let ct ← instantiateListFast coreWalkFuel t vs 0
-              pure (← r.infer d ct, c)
+          let (x, c) ← inferEnvStep r fe (inferEnvA r fe fuel) d t vs eid c
           pure (x, { c with cache := c.cache.insert (t, d, eid) x })
 
 end ConRon.Arena

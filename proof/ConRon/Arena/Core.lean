@@ -1250,36 +1250,60 @@ def substConst0 (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
     | _ => pure h
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:648-664 Expr.substConstAll —
-substitute the level-monomorphic constant `n` by the *closed* term `r`
-everywhere, including under binders.  `fvar` annotations are not entered. -/
-def substConstAll (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
+the walk, memoized on the DAG: the `instantiateList` memo (keyed at cursor
+`0`) records each compound node's answer, so a shared subterm is substituted
+once.  con-leche walks the tree; the answers are the same terms. -/
+def substConstAllGo (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
   | 0, _ => fail (.internal "fuel exhausted: substConstAll")
   | fuel + 1, h => do
+    match ← instLGet (h, 0) with
+    | some x => pure x
+    | none =>
     match ← view h with
     | .const c us => do
       let el ← emptyLevels
       if c == n && us == el then pure r else pure h
     | .app f a => do
-      let f' ← substConstAll n r fuel f
-      let a' ← substConstAll n r fuel a
-      internE (.app f' a')
+      let f' ← substConstAllGo n r fuel f
+      let a' ← substConstAllGo n r fuel a
+      let x ← internE (.app f' a')
+      instLSet (h, 0) x
+      pure x
     | .lam ty b => do
-      let ty' ← substConstAll n r fuel ty
-      let b' ← substConstAll n r fuel b
-      internLamE ty' b'
+      let ty' ← substConstAllGo n r fuel ty
+      let b' ← substConstAllGo n r fuel b
+      let x ← internLamE ty' b'
+      instLSet (h, 0) x
+      pure x
     | .forallE ty b => do
-      let ty' ← substConstAll n r fuel ty
-      let b' ← substConstAll n r fuel b
-      internForallEE ty' b'
+      let ty' ← substConstAllGo n r fuel ty
+      let b' ← substConstAllGo n r fuel b
+      let x ← internForallEE ty' b'
+      instLSet (h, 0) x
+      pure x
     | .letE ty v b => do
-      let ty' ← substConstAll n r fuel ty
-      let v' ← substConstAll n r fuel v
-      let b' ← substConstAll n r fuel b
-      internE (.letE ty' v' b')
+      let ty' ← substConstAllGo n r fuel ty
+      let v' ← substConstAllGo n r fuel v
+      let b' ← substConstAllGo n r fuel b
+      let x ← internE (.letE ty' v' b')
+      instLSet (h, 0) x
+      pure x
     | .proj s i e => do
-      let e' ← substConstAll n r fuel e
-      internE (.proj s i e')
+      let e' ← substConstAllGo n r fuel e
+      let x ← internE (.proj s i e')
+      instLSet (h, 0) x
+      pure x
     | _ => pure h
+
+/-- con-leche: ConLeche/Kernel/CoreDefs.lean:648-664 Expr.substConstAll —
+substitute the level-monomorphic constant `n` by the *closed* term `r`
+everywhere, including under binders.  `fvar` annotations are not entered.
+The memo is fresh before and dropped after (it depends on `n` and `r`). -/
+def substConstAll (n : NIdx) (r : EIdx) (fuel : Nat) (h : EIdx) : AM EIdx := do
+  instLClear
+  let x ← substConstAllGo n r fuel h
+  instLClear
+  pure x
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:666-676 natOpCod — the pinned
 codomain of a structural-`Nat` operation: `Bool` for the comparisons, `Nat`

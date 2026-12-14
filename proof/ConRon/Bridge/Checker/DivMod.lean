@@ -19,6 +19,7 @@ import ConLeche.Verify.BridgeDecl
 import ConRon.Bridge.Checker.Names
 public import ConRon.Bridge.Checker.Hyp
 import ConRon.Bridge.ExprOps.Ranges
+import ConRon.Bridge.ExprOps.Subst
 import ConRon.Bridge.Specs
 import ConRon.Bridge.GrindAttr
 public import Lean.Elab.Tactic
@@ -107,35 +108,87 @@ theorem divModEnvGuard_run {env2 : Env} {fe2 : IFEnv} {cn : NIdx}
 
 /-! ## The certificate guards' walks -/
 
-/-- con-leche: ConLeche/Kernel/CoreDefs.lean:627-638 Expr.substConstAll — the
-full substitution of a level-monomorphic constant, under binders too, at any
-fuel that succeeds. -/
-theorem substConstAll_run {cn : NIdx} {nm : ConLeche.Name} {rh : EIdx} {x : Expr} :
+/-- con-leche: none — the memoized walk's frame: the store grows, the caches and
+pins stand still; only the `instantiateList` memo may change. -/
+structure SCStep (s s' : AState) : Prop where
+  ok : StateOK s'
+  ext : Ext s.store s'.store
+  caches : s'.caches = s.caches
+  pins : s'.pins = s.pins
+
+theorem SCStep.refl {s : AState} (h : StateOK s) : SCStep s s := ⟨h, Ext.refl _, rfl, rfl⟩
+
+theorem SCStep.trans {a b c : AState} (h₁ : SCStep a b) (h₂ : SCStep b c) : SCStep a c :=
+  ⟨h₂.ok, h₁.ext.trans h₂.ext, by rw [h₂.caches, h₁.caches], by rw [h₂.pins, h₁.pins]⟩
+
+theorem SCStep.of_istep {s s' : AState} (h : Frontend.IStepS s s') : SCStep s s' :=
+  ⟨h.ok, h.ext, h.caches, h.pins⟩
+
+/-- con-leche: ConLeche/Kernel/CoreDefs.lean:648-664 Expr.substConstAll — the
+memoized walk: with the `instantiateList` memo recording answers of this
+substitution, the walk's answer is the substitution, and the memo still does. -/
+theorem substConstAllGo_run {cn : NIdx} {nm : ConLeche.Name} {rh : EIdx} {x : Expr} :
     ∀ (fuel : Nat) {h h' : EIdx} {e : Expr} {s s' : AState}, StateOK s →
       PinsOK s → denoteN s.store.ns cn = some nm → denoteE s.store rh = some x →
       denoteE s.store h = some e →
-      Arena.substConstAll cn rh fuel h s = .ok (h', s') →
-      Frontend.IStepS s s' ∧
+      MemoOK (fun _ e => Expr.substConstAll nm x e) s.memos.instLC s.store →
+      Arena.substConstAllGo cn rh fuel h s = .ok (h', s') →
+      SCStep s s' ∧ MemoOK (fun _ e => Expr.substConstAll nm x e) s'.memos.instLC s'.store ∧
         denoteE s'.store h' = some (Expr.substConstAll nm x e) := by
   intro fuel
   induction fuel with
   | zero =>
-    intro h h' e s s' _ _ _ _ _ hrun
+    intro h h' e s s' _ _ _ _ _ _ hrun
     exact absurd hrun (by first | exact AM.Never.fail _ _ _ _ | exact AM.Never.fail_any _ _ _)
   | succ fuel ih =>
-    intro h h' e s s' hst hp hn hx he hrun
+    intro h h' e s s' hst hp hn hx he hm hrun
     have hwf := hst.wf
     have hwf' := hwf
     obtain ⟨rk, hrk⟩ := hwf'
     -- one recursive call, transported
     have step : ∀ {t : AState} {a a' : EIdx} {ea : Expr} {t' : AState},
-        Frontend.IStepS s t → denoteE s.store a = some ea →
-        Arena.substConstAll cn rh fuel a t = .ok (a', t') →
-        Frontend.IStepS t t' ∧ denoteE t'.store a' = some (Expr.substConstAll nm x ea) :=
-      fun ht ha g => ih ht.ok (hp.mono ht.ext ht.pins) (denoteN_ext hn ht.ext)
-        (denote_ext hx ht.ext) (denote_ext ha ht.ext) g
-    simp only [Arena.substConstAll] at hrun
-    obtain ⟨v, s1, g1, k1⟩ := AM.bind_ok hrun
+        SCStep s t → MemoOK (fun _ e => Expr.substConstAll nm x e) t.memos.instLC t.store →
+        denoteE s.store a = some ea →
+        Arena.substConstAllGo cn rh fuel a t = .ok (a', t') →
+        SCStep t t' ∧ MemoOK (fun _ e => Expr.substConstAll nm x e) t'.memos.instLC t'.store ∧
+          denoteE t'.store a' = some (Expr.substConstAll nm x ea) :=
+      fun ht hmt ha g => ih ht.ok (hp.mono ht.ext ht.pins) (denoteN_ext hn ht.ext)
+        (denote_ext hx ht.ext) (denote_ext ha ht.ext) hmt g
+    -- an intern keeps the memo
+    have imemo : ∀ {t t' : AState}, Frontend.IStepS t t' →
+        MemoOK (fun _ e => Expr.substConstAll nm x e) t.memos.instLC t.store →
+        MemoOK (fun _ e => Expr.substConstAll nm x e) t'.memos.instLC t'.store :=
+      fun hi hmt => MemoOK.mono hmt hi.ext (by rw [hi.memos])
+    -- the arm's record, then its answer
+    have fin : ∀ {t : AState} {y : EIdx} {t' : AState}, SCStep s t →
+        MemoOK (fun _ e => Expr.substConstAll nm x e) t.memos.instLC t.store →
+        denoteE t.store y = some (Expr.substConstAll nm x e) →
+        (do instLSet (h, 0) y; pure y : AM EIdx) t = .ok (h', t') →
+        SCStep s t' ∧ MemoOK (fun _ e => Expr.substConstAll nm x e) t'.memos.instLC t'.store ∧
+          denoteE t'.store h' = some (Expr.substConstAll nm x e) := by
+      intro t y t' hts hmt hy k
+      obtain ⟨u, t1, g, k'⟩ := AM.bind_ok k
+      have het := denote_ext he hts.ext
+      obtain ⟨hs, hc, hpn, -, hmo⟩ := AM.of_run (P := fun z => z = t) rfl g
+        (ExprOps.instLSet_specG t (fun _ e => Expr.substConstAll nm x e) (h, 0) y hmt (by rw [het]; rfl)
+          (fun e' he' => by rw [het] at he'; cases he'; exact hy))
+      obtain ⟨rfl, rfl⟩ := AM.pure_ok k'
+      exact ⟨⟨⟨by rw [hs]; exact hts.ok.wf⟩, by rw [hs]; exact hts.ext, by rw [hc]; exact hts.caches,
+        by rw [hpn]; exact hts.pins⟩, hmo, by rw [hs]; exact hy⟩
+    simp only [Arena.substConstAllGo] at hrun
+    obtain ⟨o, s0, g0, k0⟩ := AM.bind_ok hrun
+    have e0 : instLGet (h, 0) s = .ok (s.memos.instLC[(h, 0)]?, s) := rfl
+    rw [e0] at g0
+    simp only [Except.ok.injEq, Prod.mk.injEq] at g0
+    obtain ⟨rfl, rfl⟩ := g0
+    cases hk : s.memos.instLC[(h, 0)]? with
+    | some y =>
+      rw [hk] at k0
+      obtain ⟨rfl, rfl⟩ := AM.pure_ok k0
+      exact ⟨SCStep.refl hst, hm, MemoOK.get hm hk e he⟩
+    | none =>
+    rw [hk] at k0
+    obtain ⟨v, s1, g1, k1⟩ := AM.bind_ok k0
     obtain ⟨e1s, hv⟩ := view_run g1
     rw [e1s] at k1
     cases v
@@ -151,66 +204,70 @@ theorem substConstAll_run {cn : NIdx} {nm : ConLeche.Name} {rh : EIdx} {x : Expr
       rcases AM.ite_ok k2 with ⟨hc, k3⟩ | ⟨hc, k3⟩
       · obtain ⟨rfl, rfl⟩ := AM.pure_ok k3
         simp only [Bool.and_eq_true, e1, e2, beq_iff_eq] at hc
-        refine ⟨Frontend.IStepS.refl hst, ?_⟩
+        refine ⟨SCStep.refl hst, hm, ?_⟩
         simp only [Expr.substConstAll, hc, and_self, ite_true]
         exact hx
       · obtain ⟨rfl, rfl⟩ := AM.pure_ok k3
         simp only [Bool.and_eq_true, e1, e2, beq_iff_eq] at hc
-        refine ⟨Frontend.IStepS.refl hst, ?_⟩
+        refine ⟨SCStep.refl hst, hm, ?_⟩
         simp only [Expr.substConstAll, ite_eq_right hc]
         exact he
     case app f a =>
       obtain ⟨ef, ea, rfl, hf, ha⟩ := denote_app_inv hwf hv he
       obtain ⟨f', s2, g2, k2⟩ := AM.bind_ok k1
-      obtain ⟨hs2, hf'⟩ := step (Frontend.IStepS.refl hst) hf g2
+      obtain ⟨hs2, hm2, hf'⟩ := step (SCStep.refl hst) hm hf g2
       obtain ⟨a', s3, g3, k3⟩ := AM.bind_ok k2
-      obtain ⟨hs3, ha'⟩ := step hs2 ha g3
+      obtain ⟨hs3, hm3, ha'⟩ := step hs2 hm2 ha g3
       have hf3 := denote_ext hf' hs3.ext
+      obtain ⟨y, s4, g4, k4⟩ := AM.bind_ok k3
       obtain ⟨hs4, hd⟩ := Frontend.internE_sstep hs3.ok
-        (viewOK_app (by rw [hf3]; rfl) (by rw [ha']; rfl)) k3
-      refine ⟨(hs2.trans hs3).trans hs4, ?_⟩
+        (viewOK_app (by rw [hf3]; rfl) (by rw [ha']; rfl)) g4
+      refine fin ((hs2.trans hs3).trans (SCStep.of_istep hs4)) (imemo hs4 hm3) ?_ k4
       rw [hd]
       simp only [denoteEView, denote_ext hf3 hs4.ext, denote_ext ha' hs4.ext, opt2,
         Expr.substConstAll]
     case lam ty b =>
       obtain ⟨et, eb, rfl, ht, hb⟩ := denote_lam_inv hwf hv he
       obtain ⟨t', s2, g2, k2⟩ := AM.bind_ok k1
-      obtain ⟨hs2, ht'⟩ := step (Frontend.IStepS.refl hst) ht g2
+      obtain ⟨hs2, hm2, ht'⟩ := step (SCStep.refl hst) hm ht g2
       obtain ⟨b', s3, g3, k3⟩ := AM.bind_ok k2
-      obtain ⟨hs3, hb'⟩ := step hs2 hb g3
+      obtain ⟨hs3, hm3, hb'⟩ := step hs2 hm2 hb g3
       have ht3 := denote_ext ht' hs3.ext
+      obtain ⟨y, s4, g4, k4⟩ := AM.bind_ok k3
       obtain ⟨hs4, hd⟩ := Frontend.internE_sstep hs3.ok
-        (viewOK_lam (by rw [ht3]; rfl) (by rw [hb']; rfl)) k3
-      refine ⟨(hs2.trans hs3).trans hs4, ?_⟩
+        (viewOK_lam (by rw [ht3]; rfl) (by rw [hb']; rfl)) g4
+      refine fin ((hs2.trans hs3).trans (SCStep.of_istep hs4)) (imemo hs4 hm3) ?_ k4
       rw [hd]
       simp only [denoteEView, denote_ext ht3 hs4.ext, denote_ext hb' hs4.ext, opt2,
         Expr.substConstAll]
     case forallE ty b =>
       obtain ⟨et, eb, rfl, ht, hb⟩ := denote_forallE_inv hwf hv he
       obtain ⟨t', s2, g2, k2⟩ := AM.bind_ok k1
-      obtain ⟨hs2, ht'⟩ := step (Frontend.IStepS.refl hst) ht g2
+      obtain ⟨hs2, hm2, ht'⟩ := step (SCStep.refl hst) hm ht g2
       obtain ⟨b', s3, g3, k3⟩ := AM.bind_ok k2
-      obtain ⟨hs3, hb'⟩ := step hs2 hb g3
+      obtain ⟨hs3, hm3, hb'⟩ := step hs2 hm2 hb g3
       have ht3 := denote_ext ht' hs3.ext
+      obtain ⟨y, s4, g4, k4⟩ := AM.bind_ok k3
       obtain ⟨hs4, hd⟩ := Frontend.internE_sstep hs3.ok
-        (viewOK_forallE (by rw [ht3]; rfl) (by rw [hb']; rfl)) k3
-      refine ⟨(hs2.trans hs3).trans hs4, ?_⟩
+        (viewOK_forallE (by rw [ht3]; rfl) (by rw [hb']; rfl)) g4
+      refine fin ((hs2.trans hs3).trans (SCStep.of_istep hs4)) (imemo hs4 hm3) ?_ k4
       rw [hd]
       simp only [denoteEView, denote_ext ht3 hs4.ext, denote_ext hb' hs4.ext, opt2,
         Expr.substConstAll]
     case letE ty w b =>
       obtain ⟨et, ew, eb, rfl, ht, hw, hb⟩ := denote_letE_inv hwf hv he
       obtain ⟨t', s2, g2, k2⟩ := AM.bind_ok k1
-      obtain ⟨hs2, ht'⟩ := step (Frontend.IStepS.refl hst) ht g2
+      obtain ⟨hs2, hm2, ht'⟩ := step (SCStep.refl hst) hm ht g2
       obtain ⟨w', s3, g3, k3⟩ := AM.bind_ok k2
-      obtain ⟨hs3, hw'⟩ := step hs2 hw g3
+      obtain ⟨hs3, hm3, hw'⟩ := step hs2 hm2 hw g3
       obtain ⟨b', s4, g4, k4⟩ := AM.bind_ok k3
-      obtain ⟨hs4, hb'⟩ := step (hs2.trans hs3) hb g4
+      obtain ⟨hs4, hm4, hb'⟩ := step (hs2.trans hs3) hm3 hb g4
       have ht4 := denote_ext (denote_ext ht' hs3.ext) hs4.ext
       have hw4 := denote_ext hw' hs4.ext
+      obtain ⟨y, s5, g5, k5⟩ := AM.bind_ok k4
       obtain ⟨hs5, hd⟩ := Frontend.internE_sstep hs4.ok
-        (viewOK_letE (by rw [ht4]; rfl) (by rw [hw4]; rfl) (by rw [hb']; rfl)) k4
-      refine ⟨((hs2.trans hs3).trans hs4).trans hs5, ?_⟩
+        (viewOK_letE (by rw [ht4]; rfl) (by rw [hw4]; rfl) (by rw [hb']; rfl)) g5
+      refine fin (((hs2.trans hs3).trans hs4).trans (SCStep.of_istep hs5)) (imemo hs5 hm4) ?_ k5
       rw [hd]
       simp only [denoteEView, denote_ext ht4 hs5.ext, denote_ext hw4 hs5.ext,
         denote_ext hb' hs5.ext, Expr.substConstAll]
@@ -218,24 +275,53 @@ theorem substConstAll_run {cn : NIdx} {nm : ConLeche.Name} {rh : EIdx} {x : Expr
     case proj sn i sub =>
       obtain ⟨snm, es, rfl, hsn, hsub⟩ := denote_proj_inv hwf hv he
       obtain ⟨sub', s2, g2, k2⟩ := AM.bind_ok k1
-      obtain ⟨hs2, hsub'⟩ := step (Frontend.IStepS.refl hst) hsub g2
+      obtain ⟨hs2, hm2, hsub'⟩ := step (SCStep.refl hst) hm hsub g2
       have hsn2 := denoteN_ext hsn hs2.ext
+      obtain ⟨y, s3, g3, k3⟩ := AM.bind_ok k2
       obtain ⟨hs3, hd⟩ := Frontend.internE_sstep hs2.ok
-        (viewOK_proj (nview_isSome_of_denote hsn2) (by rw [hsub']; rfl)) k2
-      refine ⟨hs2.trans hs3, ?_⟩
+        (viewOK_proj (nview_isSome_of_denote hsn2) (by rw [hsub']; rfl)) g3
+      refine fin (hs2.trans (SCStep.of_istep hs3)) (imemo hs3 hm2) ?_ k3
       rw [hd]
       simp only [denoteEView, denoteN_ext hsn2 hs3.ext, denote_ext hsub' hs3.ext,
         Expr.substConstAll]
       rfl
     all_goals first
       | (obtain rfl := denote_bvar_inv hwf hv he
-         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨Frontend.IStepS.refl hst, he⟩)
+         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨SCStep.refl hst, hm, he⟩)
       | (obtain ⟨_, rfl, _⟩ := denote_fvar_inv hwf hv he
-         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨Frontend.IStepS.refl hst, he⟩)
+         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨SCStep.refl hst, hm, he⟩)
       | (obtain ⟨_, rfl, _⟩ := denote_sort_inv hwf hv he
-         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨Frontend.IStepS.refl hst, he⟩)
+         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨SCStep.refl hst, hm, he⟩)
       | (obtain rfl := denote_lit_inv hwf hv he
-         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨Frontend.IStepS.refl hst, he⟩)
+         obtain ⟨rfl, rfl⟩ := AM.pure_ok k1; exact ⟨SCStep.refl hst, hm, he⟩)
+
+/-- con-leche: ConLeche/Kernel/CoreDefs.lean:627-638 Expr.substConstAll — the
+full substitution of a level-monomorphic constant, under binders too, at any
+fuel that succeeds (the memo fresh before, dropped after). -/
+theorem substConstAll_run {cn : NIdx} {nm : ConLeche.Name} {rh : EIdx} {x : Expr} :
+    ∀ (fuel : Nat) {h h' : EIdx} {e : Expr} {s s' : AState}, StateOK s →
+      PinsOK s → denoteN s.store.ns cn = some nm → denoteE s.store rh = some x →
+      denoteE s.store h = some e →
+      Arena.substConstAll cn rh fuel h s = .ok (h', s') →
+      SCStep s s' ∧
+        denoteE s'.store h' = some (Expr.substConstAll nm x e) := by
+  intro fuel h h' e s s' hst hp hn hx he hrun
+  simp only [Arena.substConstAll] at hrun
+  obtain ⟨u, s1, g1, k1⟩ := AM.bind_ok hrun
+  have e1 : instLClear s = .ok ((), { s with memos := { s.memos with instLC := ∅ } }) := rfl
+  rw [e1] at g1
+  simp only [Except.ok.injEq, Prod.mk.injEq] at g1
+  obtain ⟨-, rfl⟩ := g1
+  obtain ⟨y, s2, g2, k2⟩ := AM.bind_ok k1
+  obtain ⟨hs2, -, hy⟩ := substConstAllGo_run fuel (s := { s with memos := { s.memos with instLC := ∅ } })
+    ⟨hst.wf⟩ (hp.mono (Ext.refl _) rfl) hn hx he (MemoOK.of_empty rfl) g2
+  obtain ⟨u2, s3, g3, k3⟩ := AM.bind_ok k2
+  have e3 : instLClear s2 = .ok ((), { s2 with memos := { s2.memos with instLC := ∅ } }) := rfl
+  rw [e3] at g3
+  simp only [Except.ok.injEq, Prod.mk.injEq] at g3
+  obtain ⟨-, rfl⟩ := g3
+  obtain ⟨rfl, rfl⟩ := AM.pure_ok k3
+  exact ⟨⟨⟨hs2.ok.wf⟩, hs2.ext, hs2.caches, hs2.pins⟩, hy⟩
 
 /-- con-leche: ConLeche/Kernel/Checker.lean:122-130 divModDeclPin — one
 variant's pinned defining expression: seven pin reads and handle tests, each
@@ -1263,6 +1349,10 @@ theorem CoreStep.of_istep {env : Env} {fe : IFEnv} {s s' : AState}
     (hck : CheckOK false env fe s) (h : Frontend.IStepS s s') : CoreStep env fe s s' :=
   ⟨hck.mono h.ok h.ext h.caches h.pins, h.ext, h.pins⟩
 
+theorem CoreStep.of_scstep {env : Env} {fe : IFEnv} {s s' : AState}
+    (hck : CheckOK false env fe s) (h : SCStep s s') : CoreStep env fe s s' :=
+  ⟨hck.mono h.ok h.ext h.caches h.pins, h.ext, h.pins⟩
+
 theorem lbbF_runsC {env : Env} {fe : IFEnv} {p : EIdx} {E : Expr}
     {s : AState} (hck : CheckOK false env fe s) (hd : denoteE s.store p = some E) :
     RunsC env fe (looseBVarsBoundedFast coreWalkFuel 0 p) s (E.looseBVarsBounded 0) := by
@@ -1365,7 +1455,7 @@ theorem divModCertGuard_run {env : Env} {fe : IFEnv} {cn : NIdx}
   simp only [Bool.and_assoc]
   refine RunsC.bind fun {p s1} g1 => ?_
   obtain ⟨hs1, hpd⟩ := substConstAll_run coreWalkFuel hck.state hck.pins hn hv hpf g1
-  have c1 := CoreStep.of_istep hck hs1
+  have c1 := CoreStep.of_scstep hck hs1
   refine ⟨c1, ?_⟩
   refine RunsC.bindB (lbbF_runsC c1.ok hpd) fun {s2} c2 => ?_
   refine RunsC.guard c2.ok rfl fun _ => ?_
@@ -1668,7 +1758,7 @@ theorem checkDivModCerts_bridge_aux {env : Env} {fe : IFEnv}
     obtain ⟨p, s2, g2, r3⟩ := AM.bind_ok r2
     obtain ⟨hs2, hpd⟩ := substConstAll_run coreWalkFuel c1.ok.state c1.ok.pins
       (denoteN_ext hn c1.ext) (denote_ext hv c1.ext) (denote_ext hpx c1.ext) g2
-    have c2 := CoreStep.of_istep c1.ok hs2
+    have c2 := CoreStep.of_scstep c1.ok hs2
     have c02 := c1.trans c2
     obtain ⟨hs', s3, g3, r4⟩ := AM.bind_ok r3
     obtain ⟨hs3, hhs⟩ := substConst0List_run hyps hx c2.ok.state c2.ok.pins

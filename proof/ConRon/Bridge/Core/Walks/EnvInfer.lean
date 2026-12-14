@@ -140,6 +140,64 @@ theorem get_triple (s₀ : AState) :
     ⦃fun s => s = s₀⦄ (get : AM AState) ⦃fun r s => r = s₀ ∧ s = s₀; ⊤⦄ := by
   vcgen
 
+/-- The open-depth walk reads the store and changes nothing. -/
+theorem ienvOdGo_triple : ∀ (fuel : Nat) (m : Std.HashMap EIdx Nat) (t : EIdx) (s₀ : AState),
+    ⦃fun s => s = s₀⦄ ienvOdGo m fuel t ⦃fun _ s => s = s₀; ⊤⦄
+  | 0, m, t, s₀ => by rw [ienvOdGo_zero]; vcgen
+  | fuel + 1, m, t, s₀ => by
+    have ih := ienvOdGo_triple fuel
+    have h2 : ∀ m x y, ⦃fun s => s = s₀⦄ ienvOdArm2 m fuel x y ⦃fun _ s => s = s₀; ⊤⦄ := by
+      intro m x y
+      unfold ienvOdArm2
+      refine triple_seq (ih m x s₀) ?_
+      rintro ⟨k1, m1⟩ s1 hs1
+      subst s1
+      dsimp only
+      split
+      · vcgen
+      · refine triple_seq (ih m1 y s₀) ?_
+        rintro ⟨k2, m2⟩ s2 hs2
+        subst s2
+        vcgen
+    have h3 : ∀ m x y z, ⦃fun s => s = s₀⦄ ienvOdArm3 m fuel x y z ⦃fun _ s => s = s₀; ⊤⦄ := by
+      intro m x y z
+      unfold ienvOdArm3
+      refine triple_seq (ih m x s₀) ?_
+      rintro ⟨k1, m1⟩ s1 hs1
+      subst s1
+      dsimp only
+      split
+      · vcgen
+      · refine triple_seq (ih m1 y s₀) ?_
+        rintro ⟨k2, m2⟩ s2 hs2
+        subst s2
+        dsimp only
+        split
+        · vcgen
+        · refine triple_seq (ih m2 z s₀) ?_
+          rintro ⟨k3, m3⟩ s3 hs3
+          subst s3
+          vcgen
+    rw [ienvOdGo_succ]
+    refine triple_seq (instListCutoff_spec s₀ t 0) ?_
+    rintro cut s1 ⟨hs1, -⟩
+    subst s1
+    split
+    · vcgen
+    · split
+      · vcgen
+      · refine triple_seq (view_spec s₀ t) ?_
+        rintro v s2 ⟨hs2, -⟩
+        subst s2
+        dsimp only
+        split
+        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
+        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
+        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
+        · refine triple_seq (h3 _ _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
+        · refine triple_seq (ih _ _ s₀) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
+        · vcgen
+
 /-- `inferLamResult` (as `Arms/InferIO.lean`'s `inferLamResult_spec`, which this module cannot
 import: `Arms/Infer.lean` imports this one). -/
 theorem inferLamResult_specE (s₀ : AState) (ty bt : EIdx) (d : Nat)
@@ -479,10 +537,9 @@ theorem inferEnvA_spec {fuel : Nat}
         rintro res s1 ⟨hok1, hx1, hp1, hsimE⟩
         exact triple_pure_post ⟨hok1, hx1, hp1, Nat.le_refl _, E, fun _ _ => rfl, hcall.ext hx1,
           hsimE⟩
-      · refine triple_seq (get_triple s₀) ?_
-        rintro g s1 ⟨hg, hs1⟩
+      · refine triple_seq (ienvOdGo_triple coreWalkFuel c.depth t s₀) ?_
+        rintro ⟨od, dm⟩ s1 hs1
         subst s1
-        subst g
         dsimp only
         split
         · exact envLeaf_spec hsim s₀ d t vs _ tx ws E hok ht hvec (hcall.depth _) hw

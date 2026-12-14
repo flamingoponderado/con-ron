@@ -34,6 +34,7 @@ public import ConRon.Bridge.ExprOps.Subst
 public import ConRon.Bridge.Core.Walks.Spec
 import ConRon.Bridge.Core.Memo
 public import ConRon.Bridge.Core.Knot
+public import ConRon.Bridge.Core.Walks.EnvExpr
 import ConRon.Bridge.Specs
 
 public section
@@ -434,13 +435,25 @@ a twin step outcome. -/
   | .done e => Expr.WScoped d e
   | .cont e => Expr.WScoped d e
 
+/-- con-leche: none — the twin's step `R` against the mirror's `R0`: the same answer, or a
+continuation that answers (in either mode) what the mirror's continuation answers (the twin may
+take several β/ζ steps at once, `betaEnvA`). -/
+@[expose] def StepRef (eager : Bool) (env : Env) (d : Nat) : ConLeche.WhnfStep → ConLeche.WhnfStep → Prop
+  | .done a, .done b => a = b
+  | .cont a, .cont b => ∀ c, ConLeche.WR .verified eager env c d a b
+  | _, _ => False
+
+theorem StepRef.refl {d : Nat} : ∀ (R : ConLeche.WhnfStep), StepRef eager env d R R
+  | .done _ => rfl
+  | .cont a => fun _ => ConLeche.WR.refl a
+
 /-- con-leche: ConLeche/Verify/BetaSpine.lean:202 whnfAppW — the carry's
 postcondition at a step-returning walk whose pure side is `P`. -/
 @[expose] def StepPost (eager : Bool) (env : Env) (fe : IFEnv) (d : Nat) (s₀ : AState)
     (P : Nat → CheckM ConLeche.WhnfStep) (r : ConRon.Arena.WhnfStep) (s' : AState) :
     Prop :=
   CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧ s'.pins = s₀.pins ∧
-  ∃ R, denoteStep s'.store r = some R ∧ StepWS d R ∧ ∃ F, P F = .ok R
+  ∃ R, denoteStep s'.store r = some R ∧ StepWS d R ∧ ∃ R0 F, P F = .ok R0 ∧ StepRef eager env d R0 R
 
 /-- con-leche: none — the argument vector of one batched spine walk, at a
 store: it denotes `xs`, each well scoped. -/
@@ -541,6 +554,263 @@ theorem extract_self_succ {α : Type} (args : Array α) {i : Nat} (hi : i < args
     Array.extract_eq_empty_of_le (Nat.min_le_left _ _)]
   rfl
 
+/-! ### β and ζ under an environment (`betaEnvA`) -/
+
+theorem be_mkAppN_append : ∀ (as bs : List Expr) (f : Expr),
+    Expr.mkAppN f (as ++ bs) = Expr.mkAppN (Expr.mkAppN f as) bs
+  | [], _, _ => rfl
+  | a :: as, bs, f => be_mkAppN_append as bs (.app f a)
+
+theorem be_instList_mkAppN : ∀ (as : List Expr) (f : Expr) (xs : List Expr),
+    (Expr.mkAppN f as).instantiateList xs
+      = Expr.mkAppN (f.instantiateList xs) (as.map (·.instantiateList xs))
+  | [], _, _ => rfl
+  | a :: as, f, xs => by
+    simp only [Expr.mkAppN, List.map_cons]
+    rw [be_instList_mkAppN as (.app f a) xs]
+    simp [Expr.instantiateList]
+
+theorem be_wscoped_mkAppN_inv {d : Nat} : ∀ (xs : List Expr) {f : Expr},
+    Expr.WScoped d (Expr.mkAppN f xs) → Expr.WScoped d f ∧ ∀ x ∈ xs, Expr.WScoped d x
+  | [], _, h => ⟨h, by simp⟩
+  | x :: xs, f, h => by
+    obtain ⟨h1, h2⟩ := be_wscoped_mkAppN_inv xs h
+    simp only [Expr.WScoped] at h1
+    refine ⟨h1.1, fun y hy => ?_⟩
+    rcases List.mem_cons.mp hy with rfl | hy
+    · exact h1.2
+    · exact h2 y hy
+
+theorem be_denoteEList_append {st : EStore} : ∀ {a : List EIdx} {as : List Expr} {b : List EIdx}
+    {bs : List Expr}, Frontend.denoteEList st a = some as → Frontend.denoteEList st b = some bs →
+    Frontend.denoteEList st (a ++ b) = some (as ++ bs) := by
+  intro a as b bs ha hb
+  rw [denoteEList_append_eq, ha, hb]; rfl
+
+theorem be_denoteEList_cons {st : EStore} {a : EIdx} {as : List EIdx} {zs : List Expr}
+    (h : Frontend.denoteEList st (a :: as) = some zs) :
+    ∃ x xs, denoteE st a = some x ∧ Frontend.denoteEList st as = some xs ∧ zs = x :: xs := by
+  simp only [Frontend.denoteEList] at h
+  cases hx : denoteE st a with
+  | none => simp [hx] at h
+  | some x =>
+    cases hxs : Frontend.denoteEList st as with
+    | none => simp [hx, hxs] at h
+    | some xs => simp [hx, hxs] at h; exact ⟨x, xs, rfl, rfl, h.symm⟩
+
+theorem be_instLVec_full {st : EStore} {ev : Array EIdx} {ws : List Expr}
+    (h : ExprOps.InstLVec st ev ws) : ExprOps.InstLVec st (ev.extract 0 ev.size) ws := by
+  simpa using h
+
+@[expose] def PSPost (eager : Bool) (env : Env) (fe : IFEnv) (s₀ : AState) (X : List Expr)
+    (r : List EIdx) (s' : AState) : Prop :=
+  CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧ s'.pins = s₀.pins ∧
+    Frontend.denoteEList s'.store r = some X
+
+@[expose] def BFPost (eager : Bool) (env : Env) (fe : IFEnv) (d : Nat) (s₀ : AState) (X : Expr)
+    (r : ConRon.Arena.WhnfStep) (s' : AState) : Prop :=
+  CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧ s'.pins = s₀.pins ∧
+    denoteStep s'.store r = some (.cont X) ∧ Expr.WScoped d X
+
+@[expose] def BEPost (eager : Bool) (env : Env) (fe : IFEnv) (d : Nat) (s₀ : AState) (E : Expr)
+    (r : ConRon.Arena.WhnfStep) (s' : AState) : Prop :=
+  CheckOK eager env fe s' ∧ Ext s₀.store s'.store ∧ s'.pins = s₀.pins ∧
+    ∃ X, denoteStep s'.store r = some (.cont X) ∧ Expr.WScoped d X ∧
+      ∀ c', ConLeche.WR .verified eager env c' d E X
+
+theorem be_getAppArgs_of_not_app : ∀ (T : Expr), (∀ f a, T ≠ .app f a) → T.getAppArgs = []
+  | .app f a, h => absurd rfl (h f a)
+  | .bvar _, _ | .fvar _ _, _ | .sort _, _ | .const _ _, _ | .lam _ _, _ | .forallE _ _, _
+  | .letE _ _ _, _ | .lit _, _ | .proj _ _ _, _ => rfl
+
+/-- Queue the substituted spine arguments in front of the pending ones. -/
+theorem pushSpine_spec (ev : Array EIdx) (ws : List Expr) :
+    ∀ (fuel : Nat) (t : EIdx) (pend : List EIdx) (s₀ : AState) (T : Expr) (PE : List Expr),
+      CheckOK eager env fe s₀ → denoteE s₀.store t = some T →
+      ExprOps.InstLVec s₀.store ev ws → Frontend.denoteEList s₀.store pend = some PE →
+      ⦃fun st => st = s₀⦄ ConRon.Arena.pushSpine fuel ev t pend
+      ⦃fun r s' => PSPost eager env fe s₀ (T.getAppArgs.map (·.instantiateList ws) ++ PE) r s'; ⊤⦄ := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro t pend s₀ T PE _ _ _ _
+    rw [ConRon.Arena.pushSpine.eq_1]
+    exact triple_fail
+  | succ fuel ih =>
+    intro t pend s₀ T PE hok hdt hvec hpd
+    have hwf := hok.state.wf
+    rw [ConRon.Arena.pushSpine.eq_2]
+    obtain ⟨w, hw⟩ := denoteE_view hdt
+    have htw := EStore.tagOf_of_view hw
+    by_cases hta : (t.tag == ETag.app) = true
+    · rw [ite_eq_left hta]
+      cases w with
+      | app g a =>
+        obtain ⟨G, A, rfl, hG, hA⟩ := denote_app_inv hwf hw hdt
+        refine view_bind_triple hw ?_
+        dsimp only
+        refine triple_seq (instantiateRevRange_ok_spec s₀ a ev 0 ev.size A ws hok hA
+          (be_instLVec_full hvec)) ?_
+        rintro a' s1 ⟨hok1, hx1, hp1, hda'⟩
+        refine triple_mono (ih g (a' :: pend) s1 G (A.instantiateList ws :: PE) hok1 (denote_ext hG hx1)
+          (ExprOps.InstLVec.ext hvec hx1)
+          (by simp only [Frontend.denoteEList, hda', denoteEList_ext' hx1 hpd])) ?_
+        rintro r s' ⟨h1, h2, h3, h4⟩
+        refine ⟨h1, hx1.trans h2, by rw [h3, hp1], ?_⟩
+        rw [h4]
+        simp [Expr.getAppArgs, List.map_append, List.append_assoc]
+      | _ =>
+        have hta' : t.tag = ETag.app := by simpa using hta
+        rw [hta'] at htw; simp [ENodeView.tagOf] at htw <;> contradiction
+    · rw [ite_eq_right hta]
+      have hna : ∀ f a, w ≠ .app f a := by
+        rintro f a rfl; exact hta (by rw [htw]; rfl)
+      have hnil := be_getAppArgs_of_not_app T (denote_not_app hwf hw hdt hna)
+      vcgen
+      subst_vars
+      exact ⟨hok, Ext.refl _, rfl, by rw [hnil]; exact hpd⟩
+
+/-- The end of the walk. -/
+theorem betaEnvFin_spec (d : Nat) (t : EIdx) (ev : Array EIdx) (pend : List EIdx) (s₀ : AState)
+    (T : Expr) (ws PE : List Expr) (hok : CheckOK eager env fe s₀) (hdt : denoteE s₀.store t = some T)
+    (hvec : ExprOps.InstLVec s₀.store ev ws) (hpd : Frontend.denoteEList s₀.store pend = some PE)
+    (hwT : Expr.WScoped d (T.instantiateList ws)) (hwP : ∀ p ∈ PE, Expr.WScoped d p) :
+    ⦃fun st => st = s₀⦄ ConRon.Arena.betaEnvFin t ev pend
+    ⦃fun r s' => BFPost eager env fe d s₀ (Expr.mkAppN (T.instantiateList ws) PE) r s'; ⊤⦄ := by
+  unfold ConRon.Arena.betaEnvFin
+  refine triple_seq (instantiateRevRange_ok_spec s₀ t ev 0 ev.size T ws hok hdt
+    (be_instLVec_full hvec)) ?_
+  rintro e2 s1 ⟨hok1, hx1, hp1, hde2⟩
+  refine triple_seq (ExprOps.mkAppN_spec pend s1 e2 hok1.state (by rw [hde2]; rfl)
+    (by rw [denoteEList_ext' hx1 hpd]; rfl)) ?_
+  rintro r s2 ⟨hst2, hx2, _, hc2, hp2, hrel⟩
+  vcgen
+  subst_vars
+  exact ⟨hok1.mono hst2 hx2 hc2 hp2, hx1.trans hx2, by rw [hp2, hp1],
+    by simp [denoteStep, hrel _ _ hde2 (denoteEList_ext' hx1 hpd)],
+    Expr.WScoped.mkAppN hwT hwP⟩
+
+/-- **`betaEnvA`**: the continuation it hands the loop answers what the substituted term,
+applied to the pending arguments, answers. -/
+theorem betaEnvA_spec (d : Nat) : ∀ (fuel : Nat) (t : EIdx) (ev : Array EIdx) (pend : List EIdx)
+    (s₀ : AState) (T : Expr) (ws PE : List Expr), CheckOK eager env fe s₀ →
+    denoteE s₀.store t = some T → ExprOps.InstLVec s₀.store ev ws →
+    Frontend.denoteEList s₀.store pend = some PE →
+    Expr.WScoped d (T.instantiateList ws) → (∀ p ∈ PE, Expr.WScoped d p) →
+    ⦃fun st => st = s₀⦄ ConRon.Arena.betaEnvA fuel t ev pend
+    ⦃fun r s' => BEPost eager env fe d s₀ (Expr.mkAppN (T.instantiateList ws) PE) r s'; ⊤⦄ := by
+  have fin : ∀ (t : EIdx) (ev : Array EIdx) (pend : List EIdx) (s₀ : AState) (T : Expr)
+      (ws PE : List Expr), CheckOK eager env fe s₀ → denoteE s₀.store t = some T →
+      ExprOps.InstLVec s₀.store ev ws → Frontend.denoteEList s₀.store pend = some PE →
+      Expr.WScoped d (T.instantiateList ws) → (∀ p ∈ PE, Expr.WScoped d p) →
+      ⦃fun st => st = s₀⦄ ConRon.Arena.betaEnvFin t ev pend
+      ⦃fun r s' => BEPost eager env fe d s₀ (Expr.mkAppN (T.instantiateList ws) PE) r s'; ⊤⦄ := fun t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP =>
+    triple_mono (betaEnvFin_spec d t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP)
+      (fun _ _ ⟨h1, h2, h3, h4, h5⟩ => ⟨h1, h2, h3, _, h4, h5, fun _ => ConLeche.WR.refl _⟩)
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP
+    rw [ConRon.Arena.betaEnvA.eq_1]
+    exact fin t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP
+  | succ fuel ih =>
+    intro t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP
+    have hwf := hok.state.wf
+    rw [ConRon.Arena.betaEnvA.eq_def]
+    dsimp only
+    by_cases htl : (t.tag == ETag.lam) = true
+    · rw [ite_eq_left htl]
+      cases pend with
+      | nil => exact fin t ev [] s₀ T ws PE hok hdt hvec hpd hwT hwP
+      | cons a rest =>
+        obtain ⟨A, PE', hA, hPE', rfl⟩ := be_denoteEList_cons hpd
+        obtain ⟨ty, body, Ty, Body, hvb, rfl, hty, hbody⟩ :=
+          viewBind_of_lam_tag hwf (by simpa using htl) hdt
+        have hwB : Expr.WScoped d (Body.instantiateList ws 1) := by
+          rw [ConLeche.instList_lam] at hwT
+          simp only [Expr.WScoped] at hwT
+          exact hwT.2
+        have hwA : Expr.WScoped d A := hwP A (by simp)
+        have hwB1 : Expr.WScoped d (Body.instantiateList (A :: ws)) := by
+          rw [ConLeche.instList_cons0]
+          exact Expr.WScoped.instantiate1_gen hwA 0 hwB
+        refine triple_seq (viewBind_spec s₀ t) ?_
+        rintro o s1 ⟨hs1, rfl⟩
+        subst s1
+        rw [hvb]
+        dsimp only
+        refine triple_mono (ih body (ev.push a) rest s₀ Body (A :: ws) PE' hok hbody
+          (InstLVec.push hvec hA) hPE' hwB1 (fun p hp => hwP p (by simp [hp]))) ?_
+        rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+        refine ⟨h1, h2, h3, X, hX, hwX, fun c' => ConLeche.WR.trans ?_ (hR c')⟩
+        rw [ConLeche.instList_lam, Expr.mkAppN, Expr.instantiateList_cons ws Body A 0]
+        exact ConLeche.WR.mkAppN PE' (ConLeche.WR.beta _ _ _)
+    · rw [ite_eq_right htl]
+      by_cases htz : (t.tag == ETag.letE) = true
+      · rw [ite_eq_left htz]
+        obtain ⟨w, hw⟩ := denoteE_view hdt
+        have htw := EStore.tagOf_of_view hw
+        cases w with
+        | letE ty v b =>
+          obtain ⟨Ty, V, B, rfl, hTy, hV, hB⟩ := denote_letE_inv hwf hw hdt
+          refine view_bind_triple hw ?_
+          dsimp only
+          have hLe : (Expr.letE Ty V B).instantiateList ws
+              = Expr.letE (Ty.instantiateList ws) (V.instantiateList ws) (B.instantiateList ws 1) := by
+            simp [Expr.instantiateList]
+          have hw3 := hwT
+          rw [hLe] at hw3
+          simp only [Expr.WScoped] at hw3
+          have hwB1 : Expr.WScoped d (B.instantiateList (V.instantiateList ws :: ws)) := by
+            rw [ConLeche.instList_cons0]
+            exact Expr.WScoped.instantiate1_gen hw3.2.1 0 hw3.2.2
+          refine triple_seq (instantiateRevRange_ok_spec s₀ v ev 0 ev.size V ws hok hV
+            (be_instLVec_full hvec)) ?_
+          rintro v2 s1 ⟨hok1, hx1, hp1, hdv2⟩
+          refine triple_mono (ih b (ev.push v2) pend s1 B (V.instantiateList ws :: ws) PE hok1
+            (denote_ext hB hx1) (InstLVec.push (ExprOps.InstLVec.ext hvec hx1) hdv2)
+            (denoteEList_ext' hx1 hpd) hwB1 hwP) ?_
+          rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+          refine ⟨h1, hx1.trans h2, by rw [h3, hp1], X, hX, hwX,
+            fun c' => ConLeche.WR.trans ?_ (hR c')⟩
+          rw [hLe, Expr.instantiateList_cons ws B _ 0]
+          exact ConLeche.WR.mkAppN PE (ConLeche.WR.zeta _ _ _)
+        | _ =>
+          have htz' : t.tag = ETag.letE := by simpa using htz
+          rw [htz'] at htw; simp [ENodeView.tagOf] at htw <;> contradiction
+      · rw [ite_eq_right htz]
+        by_cases hta : (t.tag == ETag.app) = true
+        · rw [ite_eq_left hta]
+          refine triple_seq (ExprOps.getAppFn_spec coreWalkFuel s₀ t hok.state (by rw [hdt]; rfl)) ?_
+          rintro h s1 ⟨hs1, hrelh⟩
+          subst s1
+          have hdh := hrelh T hdt
+          by_cases hhl : (h.tag == ETag.lam) = true
+          · rw [ite_eq_left hhl]
+            refine triple_seq (pushSpine_spec ev ws coreWalkFuel t pend s₀ T PE hok hdt hvec hpd) ?_
+            rintro pend' s2 ⟨hok2, hx2, hp2, hda'⟩
+            have hsplit : T.instantiateList ws = Expr.mkAppN (T.getAppFn.instantiateList ws)
+                (T.getAppArgs.map (·.instantiateList ws)) := by
+              conv => lhs; rw [← Expr.mkAppN_getApp T]
+              exact be_instList_mkAppN _ _ _
+            have hwsp := hwT
+            rw [hsplit] at hwsp
+            obtain ⟨hwH, hwAs⟩ := be_wscoped_mkAppN_inv _ hwsp
+            refine triple_mono (ih h ev pend' s2 T.getAppFn ws _ hok2 (denote_ext hdh hx2)
+              (ExprOps.InstLVec.ext hvec hx2) hda'
+              hwH (fun p hp => by
+                rcases List.mem_append.mp hp with hp | hp
+                · exact hwAs p hp
+                · exact hwP p hp)) ?_
+            rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+            refine ⟨h1, hx2.trans h2, by rw [h3, hp2], X, hX, hwX, fun c' => ?_⟩
+            have := hR c'
+            rwa [be_mkAppN_append, ← hsplit] at this
+          · rw [ite_eq_right hhl]
+            exact fin t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP
+        · rw [ite_eq_right hta]
+          exact fin t ev pend s₀ T ws PE hok hdt hvec hpd hwT hwP
+
 /-- con-leche: ConLeche/Verify/BetaSpine.lean:220 betaPeelW — **the
 `betaPeel` carry**, by induction on `args.size - i`. -/
 theorem betaPeel_carry (d : Nat) (args : Array EIdx) (xs : List Expr) :
@@ -560,13 +830,11 @@ theorem betaPeel_carry (d : Nat) (args : Array EIdx) (xs : List Expr) :
     simp only [Array.length_toList] at hlen
     have hnil : xs.drop i = [] := List.drop_eq_nil_of_le (by omega)
     rw [ConRon.Arena.betaPeel, dite_eq_right (by omega)]
-    refine triple_seq (instantiateRevRange_ok_spec s₀ t args s i T ws hok hdt hacc) ?_
-    rintro e2 s1 ⟨hok1, hx1, hp1, hde2⟩
-    vcgen
-    subst_vars
-    refine ⟨hok1, hx1, hp1, .cont (T.instantiateList ws),
-      by simp [denoteStep, hde2], hwT, 0, ?_⟩
-    rw [hnil]; exact mBP_nil
+    refine triple_mono (betaEnvA_spec d coreWalkFuel t _ [] s₀ T ws [] hok hdt hacc rfl hwT
+      (by simp)) ?_
+    rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+    exact ⟨h1, h2, h3, .cont X, hX, hwX, .cont (T.instantiateList ws), 0,
+      by rw [hnil]; exact mBP_nil, hR⟩
   | succ k ih =>
     intro t s i s₀ T ws hk hsi hok hctx hdt hacc hwT
     have hwf := hok.state.wf
@@ -600,8 +868,8 @@ theorem betaPeel_carry (d : Nat) (args : Array EIdx) (xs : List Expr) :
         rw [extract_succ_push args hsi hi]; exact InstLVec.push hacc hdA
       refine triple_mono (ih body s (i + 1) s₀ Body (A :: ws)
         (by omega) (by omega) hok hctx hbody hacc1 hwB1) ?_
-      rintro r s' ⟨hck, hx, hp, R, hdR, hwR, F, hF⟩
-      refine ⟨hck, hx, hp, R, hdR, hwR, F, ?_⟩
+      rintro r s' ⟨hck, hx, hp, R, hdR, hwR, R0, F, hF, hRf⟩
+      refine ⟨hck, hx, hp, R, hdR, hwR, R0, F, ?_, hRf⟩
       dsimp only at hF ⊢
       rw [hdrop', mBP_lam, ← hdrop1]
       exact hF
@@ -611,30 +879,16 @@ theorem betaPeel_carry (d : Nat) (args : Array EIdx) (xs : List Expr) :
         refine denote_not_lam hwf hw hdt ?_
         intro ty b hwm; subst hwm
         exact htl (by rw [EStore.tagOf_of_view hw]; rfl)
-      refine triple_seq (instantiateRevRange_ok_spec s₀ t args s i T ws hok hdt
-        hacc) ?_
-      rintro e2 s1 ⟨hok1, hx1, hp1, hde2⟩
-      have hrest1 : Frontend.denoteEList s1.store (args.toList.drop i) =
-          some (A :: rest) := denoteEList_ext' hx1 (by
-            rw [← hdrop']; exact ExprOps.denoteEList_drop i _ _ hctx.1)
-      refine triple_seq (ExprOps.mkAppNFrom_spec _ s1 e2 args i rfl
-        hok1.state (by rw [hde2]; rfl) (by rw [hrest1]; rfl)) ?_
-      rintro r s2 ⟨hst2, hx2, _, hc2, hp2, hrel⟩
-      have hpost : StepPost eager env fe d s₀
-          (fun F => mBP .verified eager env F d T ws (xs.drop i)) (.cont r) s2 := by
-        refine ⟨hok1.mono hst2 hx2 hc2 hp2, hx1.trans hx2, by rw [hp2, hp1],
-          .cont (Expr.mkAppN (T.instantiateList ws) (A :: rest)),
-          by simp [denoteStep, hrel _ _ hde2 hrest1],
-          Expr.WScoped.mkAppN hwT (by
-            intro x hx; rcases List.mem_cons.mp hx with rfl | hx
-            · exact hwA
-            · exact hwrest x hx), 0, ?_⟩
-        dsimp only
-        rw [hdrop']
-        exact mBP_nonlam hnl
-      vcgen
-      subst_vars
-      exact hpost
+      have hrest0 : Frontend.denoteEList s₀.store (args.toList.drop i) = some (A :: rest) := by
+        rw [← hdrop']; exact ExprOps.denoteEList_drop i _ _ hctx.1
+      refine triple_mono (betaEnvA_spec d coreWalkFuel t _ _ s₀ T ws (A :: rest) hok hdt hacc hrest0
+        hwT (by
+          intro x hx; rcases List.mem_cons.mp hx with rfl | hx
+          · exact hwA
+          · exact hwrest x hx)) ?_
+      rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+      exact ⟨h1, h2, h3, .cont X, hX, hwX, .cont (Expr.mkAppN (T.instantiateList ws) (A :: rest)), 0,
+        by dsimp only; rw [hdrop']; exact mBP_nonlam hnl, hR⟩
 
 /-- con-leche: ConLeche/Verify/BetaSpine.lean:202 whnfAppW — **the `whnfApp`
 carry**, by induction on `args.size - i`, over `betaPeel_carry` at a λ head
@@ -664,8 +918,8 @@ theorem whnfApp_carry {fuel : Nat} (henv : ConLeche.EnvWF env)
     rw [ConRon.Arena.whnfApp, dite_eq_right (by omega)]
     vcgen
     subst_vars
-    exact ⟨hok, Ext.refl _, rfl, .done V, by simp [denoteStep, hdv], hwV, 0,
-      by rw [hnil]; exact mWA_nil⟩
+    exact ⟨hok, Ext.refl _, rfl, .done V, by simp [denoteStep, hdv], hwV, .done V, 0,
+      by rw [hnil]; exact mWA_nil, rfl⟩
   | succ k ih =>
     intro v hd vargs same i s₀ V hk hok hctx hdv hwV hdh hdva hsame
     have hwf := hok.state.wf
@@ -699,8 +953,8 @@ theorem whnfApp_carry {fuel : Nat} (henv : ConLeche.EnvWF env)
         exact Expr.WScoped.instantiate1_gen hwA 0 hwTB.2
       refine triple_mono (betaPeel_carry d args xs _ body i (i + 1) s₀
         Body [A] rfl (by omega) hok ⟨hctx.1, hctx.2.1⟩ hbody hvec hwB1) ?_
-      rintro r s' ⟨hck, hx, hp, R, hdR, hwR, F, hF⟩
-      refine ⟨hck, hx, hp, R, hdR, hwR, F, ?_⟩
+      rintro r s' ⟨hck, hx, hp, R, hdR, hwR, R0, F, hF, hRf⟩
+      refine ⟨hck, hx, hp, R, hdR, hwR, R0, F, ?_, hRf⟩
       dsimp only at hF ⊢
       rw [hdrop', mWA_lam, ← hdrop1]
       exact hF
@@ -746,9 +1000,9 @@ theorem whnfApp_carry {fuel : Nat} (henv : ConLeche.EnvWF env)
         refine triple_mono (ih ap hd (vargs.push args[i]) (ap == nodes[i]!)
           (i + 1) s2 (.app V A) (by omega) hok2 (hctx.ext hx02)
           (denote_ext hdap hx2) (wscoped_app hwV hwA) hdh' hdva' hsame2) ?_
-        rintro r s' ⟨hck, hx, hp, R, hdR, hwR, F2, hF2⟩
-        refine ⟨hck, hx02.trans hx, by rw [hp, hp2, hp1], R, hdR, hwR,
-          F1 + F2, ?_⟩
+        rintro r s' ⟨hck, hx, hp, R, hdR, hwR, R0, F2, hF2, hRf⟩
+        refine ⟨hck, hx02.trans hx, by rw [hp, hp2, hp1], R, hdR, hwR, R0,
+          F1 + F2, ?_, hRf⟩
         dsimp only at hF2 ⊢
         rw [hdrop', mWA_iota_none hnl (ConLeche.iotaRec_mono (by omega) hF1),
           ← hdrop1]
@@ -769,7 +1023,7 @@ theorem whnfApp_carry {fuel : Nat} (henv : ConLeche.EnvWF env)
           refine ⟨hok2.mono hst3 hx3 hc3 hp3, hx02.trans hx3,
             by rw [hp3, hp2, hp1], .cont (Expr.mkAppN E2 rest),
             by simp [denoteStep, hrel _ _ hdE2 hrest2],
-            Expr.WScoped.mkAppN hwE2 hwrest, F1, ?_⟩
+            Expr.WScoped.mkAppN hwE2 hwrest, .cont (Expr.mkAppN E2 rest), F1, ?_, StepRef.refl _⟩
           dsimp only
           rw [hdrop']
           exact mWA_iota_some hnl hF1

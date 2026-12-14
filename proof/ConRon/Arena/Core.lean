@@ -2644,6 +2644,58 @@ The peeled arguments are the spine range `args[s:i]`, which the substitution
 reads from its end — the same list con-leche's specification chain builds,
 the other way round. -/
 
+/-! ### β and ζ under an environment
+
+`betaEnvA fuel t env pend` reduces `mkAppN (t.instantiateList env') pend`, where `env'` is `env`
+read from its end (bound variable `j` is `env[env.size - 1 - j]`), without substituting at each
+step: a λ applied to a pending argument moves the argument into the environment, a `let` moves its
+substituted value there, and an application whose spine head is a λ queues its substituted
+arguments in front of the pending ones.  Anything else (or the fuel running out) is substituted
+once and applied to what is pending; the loop continues with that term.  Each step is a β or ζ
+step of the closed term (or no step), so the result answers what the term answers. -/
+
+/-- Queue the arguments of `t`'s application spine, each substituted, in front of `pend`. -/
+def pushSpine : Nat → Array EIdx → EIdx → List EIdx → AM (List EIdx)
+  | 0, _, _, _ => fail (.internal "fuel exhausted: pushSpine")
+  | fuel + 1, env, t, pend => do
+    if t.tag == ETag.app then
+      match ← view t with
+      | .app g a => do
+        let a' ← instantiateRevRange coreWalkFuel a env 0 env.size 0
+        pushSpine fuel env g (a' :: pend)
+      | _ => pure pend
+    else pure pend
+
+/-- The end of the walk: substitute once, apply what is pending. -/
+def betaEnvFin (t : EIdx) (env : Array EIdx) (pend : List EIdx) : AM WhnfStep := do
+  let e2 ← instantiateRevRange coreWalkFuel t env 0 env.size 0
+  let e3 ← mkAppN e2 pend
+  pure (.cont e3)
+
+def betaEnvA : Nat → EIdx → Array EIdx → List EIdx → AM WhnfStep
+  | 0, t, env, pend => betaEnvFin t env pend
+  | fuel + 1, t, env, pend => do
+    if t.tag == ETag.lam then
+      match pend with
+      | [] => betaEnvFin t env pend
+      | a :: rest =>
+        match ← viewBind t with
+        | none => failDanglingE
+        | some (_, body) => betaEnvA fuel body (env.push a) rest
+    else if t.tag == ETag.letE then
+      match ← view t with
+      | .letE _ v b => do
+        let v2 ← instantiateRevRange coreWalkFuel v env 0 env.size 0
+        betaEnvA fuel b (env.push v2) pend
+      | _ => betaEnvFin t env pend
+    else if t.tag == ETag.app then do
+      let h ← getAppFn coreWalkFuel t
+      if h.tag == ETag.lam then do
+        let pend' ← pushSpine coreWalkFuel env t pend
+        betaEnvA fuel h env pend'
+      else betaEnvFin t env pend
+    else betaEnvFin t env pend
+
 /-- con-leche: ConLeche/Cached/CoreC.lean:1107-1131 betaPeelI — peel a
 consecutive run of λ binders, their arguments the spine range `args[s:i]`,
 and substitute the whole run in ONE walk straight from the spine
@@ -2657,13 +2709,8 @@ def betaPeel (t : EIdx) (s : Nat) (args : Array EIdx) (i : Nat) :
       match ← viewBind t with
       | none => failDanglingE
       | some (_, body) => betaPeel body s args (i + 1)
-    else do
-      let e2 ← instantiateRevRange coreWalkFuel t args s i 0
-      let e3 ← mkAppNFrom e2 args i
-      pure (.cont e3)
-  else do
-    let e2 ← instantiateRevRange coreWalkFuel t args s i 0
-    pure (.cont e2)
+    else betaEnvA coreWalkFuel t (args.extract s i) (args.toList.drop i)
+  else betaEnvA coreWalkFuel t (args.extract s i) []
 termination_by args.size - i
 
 /-- con-leche: ConLeche/Cached/CoreC.lean:1133-1167 whnfAppI — the ι step of
@@ -2886,8 +2933,7 @@ def whnfCoreStep (mode : CheckMode) (r : CoreFnsA) (fe : IFEnv) (cheap : Bool)
   | .letE _ v b => do
     -- ζ, Lean's way (con-leche's task #342 S0: lets are stored as Lean
     -- stores them)
-    let e' ← instantiate1Fast coreWalkFuel b v 0
-    pure (.cont e')
+    betaEnvA coreWalkFuel b #[v] []
   | .bvar _ =>
     fail (.notImplemented "whnf beyond the supported fragment")
 

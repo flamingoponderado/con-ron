@@ -3526,74 +3526,77 @@ def ienvDepthMax : Nat := 128
 mutual
 
 /-- The depth of `t`'s open part (0 for a closed term), capped at `ienvDepthMax + 1` ("deep"),
-memoized in `m`.  It reads the store and changes nothing: it only steers the choice between the
-two paths, so nothing about its answer needs proof. -/
-def ienvOdGo (m : Std.HashMap EIdx Nat) (fuel : Nat) (t : EIdx) : AM (Nat × Std.HashMap EIdx Nat) :=
+memoized in the state's open-depth memo (`odC`, kept for the whole declaration).  It reads the
+store and writes only that memo: it only steers the choice between the two paths, so nothing
+about its answer needs proof. -/
+def ienvOdGo (fuel : Nat) (t : EIdx) : AM Nat :=
   match fuel with
-  | 0 => pure (ienvDepthMax + 1, m)
+  | 0 => pure (ienvDepthMax + 1)
   | fuel + 1 => do
-    if ← instListCutoff t 0 then pure (0, m)
+    if ← instListCutoff t 0 then pure 0
     else
-      match m[t]? with
-      | some v => pure (v, m)
+      match ← odGet t with
+      | some v => pure v
       | none => do
-        let (k, m') ←
+        let k ←
           match ← view t with
-          | .app f a => ienvOdArm2 m fuel f a
-          | .lam ty b => ienvOdArm2 m fuel ty b
-          | .forallE ty b => ienvOdArm2 m fuel ty b
-          | .letE ty v b => ienvOdArm3 m fuel ty v b
-          | .proj _ _ e => ienvOdGo m fuel e
-          | _ => pure (0, m)
+          | .app f a => ienvOdArm2 fuel f a
+          | .lam ty b => ienvOdArm2 fuel ty b
+          | .forallE ty b => ienvOdArm2 fuel ty b
+          | .letE ty v b => ienvOdArm3 fuel ty v b
+          | .proj _ _ e => ienvOdGo fuel e
+          | _ => pure 0
         let r := min (k + 1) (ienvDepthMax + 1)
-        pure (r, m'.insert t r)
+        odSet t r
+        pure r
 termination_by (fuel, 0)
 
 /-- Two children: the second is skipped once the first is past `ienvDepthMax`. -/
-def ienvOdArm2 (m : Std.HashMap EIdx Nat) (fuel : Nat) (x y : EIdx) : AM (Nat × Std.HashMap EIdx Nat) := do
-  let (k1, m) ← ienvOdGo m fuel x
-  if k1 > ienvDepthMax then pure (k1, m)
+def ienvOdArm2 (fuel : Nat) (x y : EIdx) : AM Nat := do
+  let k1 ← ienvOdGo fuel x
+  if k1 > ienvDepthMax then pure k1
   else do
-    let (k2, m) ← ienvOdGo m fuel y
-    pure (max k1 k2, m)
+    let k2 ← ienvOdGo fuel y
+    pure (max k1 k2)
 termination_by (fuel, 1)
 
 /-- Three children. -/
-def ienvOdArm3 (m : Std.HashMap EIdx Nat) (fuel : Nat) (x y z : EIdx) : AM (Nat × Std.HashMap EIdx Nat) := do
-  let (k1, m) ← ienvOdGo m fuel x
-  if k1 > ienvDepthMax then pure (k1, m)
+def ienvOdArm3 (fuel : Nat) (x y z : EIdx) : AM Nat := do
+  let k1 ← ienvOdGo fuel x
+  if k1 > ienvDepthMax then pure k1
   else do
-    let (k2, m) ← ienvOdGo m fuel y
+    let k2 ← ienvOdGo fuel y
     let k12 := max k1 k2
-    if k12 > ienvDepthMax then pure (k12, m)
+    if k12 > ienvDepthMax then pure k12
     else do
-      let (k3, m) ← ienvOdGo m fuel z
-      pure (max k12 k3, m)
+      let k3 ← ienvOdGo fuel z
+      pure (max k12 k3)
 termination_by (fuel, 1)
 
 end
 
-theorem ienvOdGo_zero (m : Std.HashMap EIdx Nat) (t : EIdx) :
-    ienvOdGo m 0 t = pure (ienvDepthMax + 1, m) := by
+theorem ienvOdGo_zero (t : EIdx) :
+    ienvOdGo 0 t = pure (ienvDepthMax + 1) := by
   rw [ienvOdGo]
 
-theorem ienvOdGo_succ (m : Std.HashMap EIdx Nat) (fuel : Nat) (t : EIdx) :
-    ienvOdGo m (fuel + 1) t = (do
-      if ← instListCutoff t 0 then pure (0, m)
+theorem ienvOdGo_succ (fuel : Nat) (t : EIdx) :
+    ienvOdGo (fuel + 1) t = (do
+      if ← instListCutoff t 0 then pure 0
       else
-        match m[t]? with
-        | some v => pure (v, m)
+        match ← odGet t with
+        | some v => pure v
         | none => do
-          let (k, m') ←
+          let k ←
             match ← view t with
-            | .app f a => ienvOdArm2 m fuel f a
-            | .lam ty b => ienvOdArm2 m fuel ty b
-            | .forallE ty b => ienvOdArm2 m fuel ty b
-            | .letE ty v b => ienvOdArm3 m fuel ty v b
-            | .proj _ _ e => ienvOdGo m fuel e
-            | _ => pure (0, m)
+            | .app f a => ienvOdArm2 fuel f a
+            | .lam ty b => ienvOdArm2 fuel ty b
+            | .forallE ty b => ienvOdArm2 fuel ty b
+            | .letE ty v b => ienvOdArm3 fuel ty v b
+            | .proj _ _ e => ienvOdGo fuel e
+            | _ => pure 0
           let r := min (k + 1) (ienvDepthMax + 1)
-          pure (r, m'.insert t r)) := by
+          odSet t r
+          pure r) := by
   rw [ienvOdGo]
 
 /-- Is the head of `h`'s application spine certainly not a bound variable?  (`false` when unsure.) -/
@@ -3676,8 +3679,7 @@ def inferEnvA (r : CoreFnsA) :
       let res ← r.infer d t
       pure (res, c)
     else do
-      let (od, dm) ← ienvOdGo c.depth coreWalkFuel t
-      let c := { c with depth := dm }
+      let od ← ienvOdGo coreWalkFuel t
       if od ≤ ienvDepthMax then do
         let ct ← instantiateListFast coreWalkFuel t vs 0
         let res ← r.infer d ct

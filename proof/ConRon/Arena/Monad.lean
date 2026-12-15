@@ -105,11 +105,15 @@ structure Memos where
   instLPLC : Std.HashMap LIdx LIdx
   /-- The same at a universe-argument LIST handle, for the `.const` arm. -/
   instLPLsC : Std.HashMap LsIdx LsIdx
+  /-- con-panqueque `DESIGN-ENVSUBST.md`: the open-depth memo of the inference under an
+  environment (`ienvOdGo`).  Its values only steer which of two paths `inferEnvA` takes, so no
+  invariant is kept about them; it is never cleared within a declaration. -/
+  odC : Std.HashMap EIdx Nat
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:486-489 instantiate1C — every
 walk starts from the empty memo (a cached walk's memo starts `none`), so this is
 what a top-level entry installs. -/
-def Memos.empty : Memos := ⟨∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅⟩
+def Memos.empty : Memos := ⟨∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅⟩
 
 instance : Inhabited Memos := ⟨Memos.empty⟩
 
@@ -817,5 +821,16 @@ fvar-range memo. -/
 @[noinline] def fvarBClear : AM Unit := do
   let s ← get
   set { s with memos := { s.memos with fvarBC := ∅ } }
+
+/-- Probe the open-depth memo (`ienvOdGo`). -/
+@[inline] def odGet (k : EIdx) : AM (Option Nat) := do
+  let s ← get; pure s.memos.odC[k]?
+
+/-- Record an open depth (`ienvOdGo`). -/
+@[noinline] def odSet (k : EIdx) (r : Nat) : AM Unit := do
+  let s ← get
+  let mp := s.memos.odC
+  let s := { s with memos := { s.memos with odC := ∅ } }
+  set { s with memos := { s.memos with odC := mp.insert k r } }
 
 end ConRon.Arena

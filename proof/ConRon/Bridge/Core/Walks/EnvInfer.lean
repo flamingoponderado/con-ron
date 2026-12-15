@@ -140,63 +140,92 @@ theorem get_triple (s₀ : AState) :
     ⦃fun s => s = s₀⦄ (get : AM AState) ⦃fun r s => r = s₀ ∧ s = s₀; ⊤⦄ := by
   vcgen
 
-/-- The open-depth walk reads the store and changes nothing. -/
-theorem ienvOdGo_triple : ∀ (fuel : Nat) (m : Std.HashMap EIdx Nat) (t : EIdx) (s₀ : AState),
-    ⦃fun s => s = s₀⦄ ienvOdGo m fuel t ⦃fun _ s => s = s₀; ⊤⦄
-  | 0, m, t, s₀ => by rw [ienvOdGo_zero]; vcgen
-  | fuel + 1, m, t, s₀ => by
+/-- A state that differs from `s₀` at most in the open-depth memo. -/
+@[expose] def OdOnly (s₀ s : AState) : Prop := ∃ m, s = { s₀ with memos := { s₀.memos with odC := m } }
+
+theorem OdOnly.refl (s : AState) : OdOnly s s := ⟨s.memos.odC, rfl⟩
+
+theorem OdOnly.trans {a b c : AState} (h1 : OdOnly a b) (h2 : OdOnly b c) : OdOnly a c := by
+  obtain ⟨m1, rfl⟩ := h1
+  obtain ⟨m2, rfl⟩ := h2
+  exact ⟨m2, rfl⟩
+
+theorem odGet_triple (s₀ : AState) (k : EIdx) :
+    ⦃fun s => s = s₀⦄ odGet k ⦃fun r s => s = s₀ ∧ r = s₀.memos.odC[k]?; ⊤⦄ := by
+  vcgen [odGet] with finish
+
+theorem odSet_triple (s₀ : AState) (k : EIdx) (r : Nat) :
+    ⦃fun s => s = s₀⦄ odSet k r ⦃fun _ s => OdOnly s₀ s; ⊤⦄ := by
+  unfold odSet
+  vcgen
+  subst_vars
+  exact ⟨_, rfl⟩
+
+/-- The open-depth walk reads the store and writes only the open-depth memo. -/
+theorem ienvOdGo_triple : ∀ (fuel : Nat) (t : EIdx) (s₀ : AState),
+    ⦃fun s => s = s₀⦄ ienvOdGo fuel t ⦃fun _ s => OdOnly s₀ s; ⊤⦄
+  | 0, t, s₀ => by rw [ienvOdGo_zero]; exact triple_pure_post (OdOnly.refl s₀)
+  | fuel + 1, t, s₀ => by
     have ih := ienvOdGo_triple fuel
-    have h2 : ∀ m x y, ⦃fun s => s = s₀⦄ ienvOdArm2 m fuel x y ⦃fun _ s => s = s₀; ⊤⦄ := by
-      intro m x y
+    have h2 : ∀ x y s₀, ⦃fun s => s = s₀⦄ ienvOdArm2 fuel x y ⦃fun _ s => OdOnly s₀ s; ⊤⦄ := by
+      intro x y s₀
       unfold ienvOdArm2
-      refine triple_seq (ih m x s₀) ?_
-      rintro ⟨k1, m1⟩ s1 hs1
-      subst s1
-      dsimp only
+      refine triple_seq (ih x s₀) ?_
+      rintro k1 s1 hs1
       split
-      · vcgen
-      · refine triple_seq (ih m1 y s₀) ?_
-        rintro ⟨k2, m2⟩ s2 hs2
-        subst s2
-        vcgen
-    have h3 : ∀ m x y z, ⦃fun s => s = s₀⦄ ienvOdArm3 m fuel x y z ⦃fun _ s => s = s₀; ⊤⦄ := by
-      intro m x y z
+      · exact triple_pure_post hs1
+      · refine triple_seq (ih y s1) ?_
+        rintro k2 s2 hs2
+        exact triple_pure_post (hs1.trans hs2)
+    have h3 : ∀ x y z s₀, ⦃fun s => s = s₀⦄ ienvOdArm3 fuel x y z ⦃fun _ s => OdOnly s₀ s; ⊤⦄ := by
+      intro x y z s₀
       unfold ienvOdArm3
-      refine triple_seq (ih m x s₀) ?_
-      rintro ⟨k1, m1⟩ s1 hs1
-      subst s1
-      dsimp only
+      refine triple_seq (ih x s₀) ?_
+      rintro k1 s1 hs1
       split
-      · vcgen
-      · refine triple_seq (ih m1 y s₀) ?_
-        rintro ⟨k2, m2⟩ s2 hs2
-        subst s2
+      · exact triple_pure_post hs1
+      · refine triple_seq (ih y s1) ?_
+        rintro k2 s2 hs2
         dsimp only
         split
-        · vcgen
-        · refine triple_seq (ih m2 z s₀) ?_
-          rintro ⟨k3, m3⟩ s3 hs3
-          subst s3
-          vcgen
+        · exact triple_pure_post (hs1.trans hs2)
+        · refine triple_seq (ih z s2) ?_
+          rintro k3 s3 hs3
+          exact triple_pure_post ((hs1.trans hs2).trans hs3)
+    have hfin : ∀ (m : AM Nat) (s₁ : AState), (⦃fun s => s = s₁⦄ m ⦃fun _ s => OdOnly s₁ s; ⊤⦄) →
+        ⦃fun s => s = s₁⦄ (do
+          let k ← m
+          let r := min (k + 1) (ienvDepthMax + 1)
+          odSet t r
+          pure r) ⦃fun _ s => OdOnly s₁ s; ⊤⦄ := by
+      intro m s₁ hm
+      refine triple_seq hm ?_
+      rintro k s2 hs2
+      refine triple_seq (odSet_triple s2 t _) ?_
+      rintro u s3 hs3
+      exact triple_pure_post (hs2.trans hs3)
     rw [ienvOdGo_succ]
     refine triple_seq (instListCutoff_spec s₀ t 0) ?_
     rintro cut s1 ⟨hs1, -⟩
     subst s1
     split
-    · vcgen
-    · split
-      · vcgen
+    · exact triple_pure_post (OdOnly.refl s₀)
+    · refine triple_seq (odGet_triple s₀ t) ?_
+      rintro o s1 ⟨hs1, -⟩
+      subst s1
+      split
+      · exact triple_pure_post (OdOnly.refl s₀)
       · refine triple_seq (view_spec s₀ t) ?_
         rintro v s2 ⟨hs2, -⟩
         subst s2
         dsimp only
         split
-        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
-        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
-        · refine triple_seq (h2 _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
-        · refine triple_seq (h3 _ _ _ _) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
-        · refine triple_seq (ih _ _ s₀) (fun km s3 hs3 => ?_); subst s3; obtain ⟨k, m'⟩ := km; vcgen
-        · vcgen
+        · exact hfin _ s₀ (h2 _ _ s₀)
+        · exact hfin _ s₀ (h2 _ _ s₀)
+        · exact hfin _ s₀ (h2 _ _ s₀)
+        · exact hfin _ s₀ (h3 _ _ _ s₀)
+        · exact hfin _ s₀ (ih _ s₀)
+        · exact hfin _ s₀ (triple_pure_post (OdOnly.refl s₀))
 
 /-- `inferLamResult` (as `Arms/InferIO.lean`'s `inferLamResult_spec`, which this module cannot
 import: `Arms/Infer.lean` imports this one). -/
@@ -537,22 +566,29 @@ theorem inferEnvA_spec {fuel : Nat}
         rintro res s1 ⟨hok1, hx1, hp1, hsimE⟩
         exact triple_pure_post ⟨hok1, hx1, hp1, Nat.le_refl _, E, fun _ _ => rfl, hcall.ext hx1,
           hsimE⟩
-      · refine triple_seq (ienvOdGo_triple coreWalkFuel c.depth t s₀) ?_
-        rintro ⟨od, dm⟩ s1 hs1
-        subst s1
-        dsimp only
+      · refine triple_seq (ienvOdGo_triple coreWalkFuel t s₀) ?_
+        rintro od s1 ⟨m, rfl⟩
+        have hok1 : CheckOK eager env fe { s₀ with memos := { s₀.memos with odC := m } } :=
+          hok.mono ⟨hok.state.wf⟩ (Ext.refl _) rfl rfl
+        refine triple_mono (Q := fun r s' => EnvPost eager env fe
+          { s₀ with memos := { s₀.memos with odC := m } } c E d (tx.instantiateList ws) r s') ?_
+          (fun r s' h => h)
+        generalize hs1 : ({ s₀ with memos := { s₀.memos with odC := m } } : AState) = s1 at hok1
+        have hst : s1.store = s₀.store := by rw [← hs1]
+        rw [← hst] at ht hvec hcall
+        clear hok
         split
-        · exact envLeaf_spec hsim s₀ d t vs _ tx ws E hok ht hvec (hcall.depth _) hw
+        · exact envLeaf_spec hsim s1 d t vs _ tx ws E hok1 ht hvec hcall hw
         · split
           · rename_i x hx
             obtain ⟨-, tx', ht', hsimE⟩ := hcall t eid x hx
             rw [ht] at ht'
             cases ht'
             rw [hE] at hsimE
-            exact triple_pure_post ⟨hok, Ext.refl _, rfl, Nat.le_refl _, E, fun _ _ => rfl,
-              hcall.depth _, hsimE⟩
-          · refine triple_seq (inferEnvStep_spec hsim _ ih s₀ d t vs eid _ tx ws E hok ht hvec
-              hE hlt (hcall.depth _) hw) ?_
+            exact triple_pure_post ⟨hok1, Ext.refl _, rfl, Nat.le_refl _, E, fun _ _ => rfl,
+              hcall, hsimE⟩
+          · refine triple_seq (inferEnvStep_spec hsim _ ih s1 d t vs eid _ tx ws E hok1 ht hvec
+              hE hlt hcall hw) ?_
             rintro ⟨x, c2⟩ s2 ⟨hok2, hx2, hp2, hnext2, E2, hE2, hcall2, hsimE⟩
             refine triple_pure_post ⟨hok2, hx2, hp2, hnext2, E2, hE2, ?_, hsimE⟩
             intro t' i' x' hc'

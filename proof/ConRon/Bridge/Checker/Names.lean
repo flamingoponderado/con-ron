@@ -192,6 +192,23 @@ theorem allLevelParamsDefinedGo_run {params : List ConLeche.Name} :
     intro tbl tbl' h e b s s' hok hm hd hrun
     have hwf : StoreWF s.store := hok.wf
     simp only [Arena.allLevelParamsDefinedGo] at hrun
+    -- The `hasLP` cutoff: the derived word is read off the state, and a node
+    -- without a level parameter answers `true` (con-leche's own lemma).
+    have e1 : ∀ (k : UInt64 → AM (Bool × Std.HashMap EIdx Bool)),
+        (derivedE h >>= k) s = k (s.store.derived h) s := fun k => rfl
+    rw [e1] at hrun
+    by_cases hlp : lpOfData (s.store.derived h) = false
+    · simp only [hlp, Bool.not_false, ↓reduceIte] at hrun
+      obtain ⟨hv, rfl⟩ := AM.pure_ok hrun
+      simp only [Prod.mk.injEq] at hv
+      obtain ⟨rfl, rfl⟩ := hv
+      have hx : e.hasLevelParam = false := by
+        rw [← ConLeche.Expr.Expr.hasLP_eq]
+        show lpOfData e.data = false
+        rw [← EStore.derived_exact hwf hd]; exact hlp
+      exact ⟨rfl, (ConLeche.Expr.allLevelParamsDefined_of_not_hasLevelParam hx).symm, hm⟩
+    have hlp' : lpOfData (s.store.derived h) = true := by simpa using hlp
+    simp only [hlp', Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hrun
     cases hhit : tbl[h]? with
     | some r =>
       rw [hhit] at hrun

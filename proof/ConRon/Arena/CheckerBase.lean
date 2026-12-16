@@ -66,33 +66,37 @@ def allLevelParamsDefinedGo (params : List ConLeche.Name)
     (memo : Std.HashMap EIdx Bool) : Nat → EIdx → AM (Bool × Std.HashMap EIdx Bool)
   | 0, _ => fail (.internal "fuel exhausted: allLevelParamsDefined")
   | fuel + 1, h => do
-    match memo[h]? with
-    | some r => pure (r, memo)
-    | none => do
-      let p : Bool × Std.HashMap EIdx Bool ← match ← view h with
-        | .bvar _ | .lit _ => pure (true, memo)
-        | .sort u => do
-          let l ← readLevel u
-          pure (l.allParamsDefined params, memo)
-        | .const _ us => do
-          let ls ← readLevels us
-          pure (ls.all (Level.allParamsDefined params), memo)
-        | .fvar _ t => allLevelParamsDefinedGo params memo fuel t
-        | .app f a => do
-          let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel f
-          if b₁ then allLevelParamsDefinedGo params memo fuel a
-          else pure (false, memo)
-        | .lam t b | .forallE t b => do
-          let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel t
-          if !b₁ then pure (false, memo) else allLevelParamsDefinedGo params memo fuel b
-        | .letE t v b => do
-          let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel t
-          if !b₁ then pure (false, memo) else do
-            let (b₂, memo) ← allLevelParamsDefinedGo params memo fuel v
-            if !b₂ then pure (false, memo)
-            else allLevelParamsDefinedGo params memo fuel b
-        | .proj _ _ e => allLevelParamsDefinedGo params memo fuel e
-      pure (p.1, p.2.insert h p.1)
+    -- con-leche's `hasLP` cutoff (`allLevelParamsDefinedC`/`enterLPD`): a node whose packed
+    -- derived word says "no level parameter" answers `true` without the memo.
+    if !(lpOfData (← derivedE h)) then pure (true, memo)
+    else do
+      match memo[h]? with
+      | some r => pure (r, memo)
+      | none => do
+        let p : Bool × Std.HashMap EIdx Bool ← match ← view h with
+          | .bvar _ | .lit _ => pure (true, memo)
+          | .sort u => do
+            let l ← readLevel u
+            pure (l.allParamsDefined params, memo)
+          | .const _ us => do
+            let ls ← readLevels us
+            pure (ls.all (Level.allParamsDefined params), memo)
+          | .fvar _ t => allLevelParamsDefinedGo params memo fuel t
+          | .app f a => do
+            let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel f
+            if b₁ then allLevelParamsDefinedGo params memo fuel a
+            else pure (false, memo)
+          | .lam t b | .forallE t b => do
+            let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel t
+            if !b₁ then pure (false, memo) else allLevelParamsDefinedGo params memo fuel b
+          | .letE t v b => do
+            let (b₁, memo) ← allLevelParamsDefinedGo params memo fuel t
+            if !b₁ then pure (false, memo) else do
+              let (b₂, memo) ← allLevelParamsDefinedGo params memo fuel v
+              if !b₂ then pure (false, memo)
+              else allLevelParamsDefinedGo params memo fuel b
+          | .proj _ _ e => allLevelParamsDefinedGo params memo fuel e
+        pure (p.1, p.2.insert h p.1)
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:2409-2413 allLevelParamsDefinedC
 The executed `allLevelParamsDefined`: one memoized DAG walk, at the parameter

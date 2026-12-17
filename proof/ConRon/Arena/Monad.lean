@@ -826,11 +826,23 @@ fvar-range memo. -/
 @[inline] def odGet (k : EIdx) : AM (Option Nat) := do
   let s ← get; pure s.memos.odC[k]?
 
+/-- con-leche: none — the open-depth memo is a direct-mapped cache of `2^16`
+cells, as the `instantiateList` memo is (`instLSlot`): a key lives only in its
+slot, the top 16 bits of a multiplicative mix of the handle word.  The answer
+only steers `inferEnvA`, so an evicted entry costs a re-walk and nothing else. -/
+def odSlot (k : EIdx) : UInt64 :=
+  (k.word.toUInt64 * 11400714819323198485) >>> 48
+
+/-- con-leche: none — insert into the direct-mapped open-depth cache: the key
+evicts whatever held its slot. -/
+def odCacheIns (mp : Std.HashMap EIdx Nat) (k : EIdx) (r : Nat) : Std.HashMap EIdx Nat :=
+  (mp.filter fun k' _ => odSlot k' != odSlot k).insert k r
+
 /-- Record an open depth (`ienvOdGo`). -/
 @[noinline] def odSet (k : EIdx) (r : Nat) : AM Unit := do
   let s ← get
   let mp := s.memos.odC
   let s := { s with memos := { s.memos with odC := ∅ } }
-  set { s with memos := { s.memos with odC := mp.insert k r } }
+  set { s with memos := { s.memos with odC := odCacheIns mp k r } }
 
 end ConRon.Arena

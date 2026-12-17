@@ -3260,12 +3260,40 @@ def openPisAtFvarsF (n : Nat) (e : EIdx) (i : Nat) :
   | some (fvs, acc, r) => pure (some (fvs, ← instantiateListFast coreWalkFuel r acc 0))
   | none => pure none
 
+/-- The loose-variable walks' memo is not consulted for the first `looseMemoBudget`
+compound nodes a walk finishes (con-leche skips its memo for nodes only one
+parent points to; small walks rarely meet a shared node, and a memo costs more
+than it saves there).  After that the walk memoises every compound node, so a
+shared DAG is walked at most `looseMemoBudget` nodes more than with the memo
+from the start. -/
+def looseMemoBudget : Nat := 1024
+
+/-- The walks' memo: the count of compound nodes finished while under budget, and
+the table (empty while under budget). -/
+abbrev LMemo := Nat × Std.HashMap (EIdx × Nat) Bool
+
+/-- A memo probe: no answer while under budget. -/
+@[inline] def lmFind (m : LMemo) (k : EIdx × Nat) : Option Bool :=
+  if m.1 < looseMemoBudget then none else m.2[k]?
+
+/-- Record an answer: while under budget only count it. -/
+@[inline] def lmIns (m : LMemo) (k : EIdx × Nat) (r : Bool) : LMemo :=
+  if m.1 < looseMemoBudget then (m.1 + 1, m.2) else (m.1, m.2.insert k r)
+
+/-- The empty memo. -/
+@[inline] def lmEmpty : LMemo := (0, ∅)
+
+theorem lmFind_some {m : LMemo} {k : EIdx × Nat} {r : Bool} (h : lmFind m k = some r) :
+    m.2[k]? = some r := by
+  unfold lmFind at h; split at h
+  · cases h
+  · exact h
+
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1518-1585 hasLooseBVarBXP
 Record one answer for `(e, i)` in the memo the walk hands back. -/
 @[inline] def hasLooseBVarBIns (e : EIdx) (i : Nat)
-    (r : Bool × Std.HashMap (EIdx × Nat) Bool) :
-    Bool × Std.HashMap (EIdx × Nat) Bool :=
-  (r.1, r.2.insert (e, i) r.1)
+    (r : Bool × LMemo) : Bool × LMemo :=
+  (r.1, lmIns r.2 (e, i) r.1)
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:858-871 Expr.hasLooseBVar
 con-leche: ConLeche/Kernel/CoreDefs.lean:873-891 Expr.hasLooseBVarB
@@ -3275,8 +3303,8 @@ per-call memo, as the cached walk has them: the cutoff stops the walk where
 the variable CANNOT occur, the memo shares a shared node's answer
 across the paths that reach it.  The memo is keyed by the node and the index,
 because the index shifts under binders. -/
-def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
-    Nat → EIdx → AM (Bool × Std.HashMap (EIdx × Nat) Bool)
+def hasLooseBVarBGo (memo : LMemo) (i : Nat) :
+    Nat → EIdx → AM (Bool × LMemo)
   | 0, _ => fail (.internal "fuel exhausted: hasLooseBVarB")
   | fuel + 1, h => do
     let bb ← bvarB fuel h
@@ -3288,7 +3316,7 @@ def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
     | .const _ _ => pure (false, memo)
     | .lit _ => pure (false, memo)
     | v =>
-      match memo[(h, i)]? with
+      match lmFind memo (h, i) with
       | some r => pure (r, memo)
       | none => do
         let r ← match v with
@@ -3318,7 +3346,7 @@ def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1587-1591 hasLooseBVarBC
 The executed `hasLooseBVarB` (one memoized DAG walk). -/
 def hasLooseBVarBFast (i : Nat) (e : EIdx) : AM Bool := do
-  pure (← hasLooseBVarBGo ∅ i coreWalkFuel e).1
+  pure (← hasLooseBVarBGo lmEmpty i coreWalkFuel e).1
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1602-1615 hasLooseBVarInP
 con-leche: ConLeche/Cached/ExprOpsC.lean:1631-1684 hasLooseBVarInXP
@@ -3327,8 +3355,8 @@ no node is built.  The packed-bound cutoff (`bvarB ≤ d`: no loose variable at
 or above `d`) at every node; under a binder the window moves up by one.  The
 memo is `hasLooseBVarBGo`'s, keyed by the node and the window's base (`w` is
 fixed for the walk). -/
-def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
-    Nat → EIdx → AM (Bool × Std.HashMap (EIdx × Nat) Bool)
+def hasLooseBVarInGo (memo : LMemo) (w d : Nat) :
+    Nat → EIdx → AM (Bool × LMemo)
   | 0, _ => fail (.internal "fuel exhausted: hasLooseBVarIn")
   | fuel + 1, h => do
     let bb ← bvarB fuel h
@@ -3340,7 +3368,7 @@ def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
     | .const _ _ => pure (false, memo)
     | .lit _ => pure (false, memo)
     | v =>
-      match memo[(h, d)]? with
+      match lmFind memo (h, d) with
       | some r => pure (r, memo)
       | none => do
         let r ← match v with
@@ -3371,7 +3399,7 @@ def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
 The window query (one memoized DAG walk); an empty window asks nothing. -/
 def hasLooseBVarIn (d w : Nat) (e : EIdx) : AM Bool := do
   if w == 0 then pure false
-  else pure (← hasLooseBVarInGo ∅ w d coreWalkFuel e).1
+  else pure (← hasLooseBVarInGo lmEmpty w d coreWalkFuel e).1
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:893-900 structUsedLater
 **Field `j` is used by a later field** — the official `infer_proj`'s

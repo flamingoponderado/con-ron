@@ -653,12 +653,12 @@ the `instantiateList` memo. -/
   let s ← get; pure s.memos.instLC[k]?
 
 /-- con-leche: none — the `instantiateList` memo is a direct-mapped cache of
-`2^20` cells: a key lives only in its slot, the top 20 bits of a multiplicative
+`2^16` cells: a key lives only in its slot, the top 16 bits of a multiplicative
 mix of the handle word and the offset (con-panqueque's
 `pancake/checker_pool.pnk` computes the same word).  Its hit rate is about 5%,
 so a cache whose miss costs one compare beats a growing hash table. -/
 def instLSlot (k : EIdx × Nat) : UInt64 :=
-  ((k.1.word.toUInt64 * 11400714819323198485) ^^^ (k.2.toUInt64 * 14313749767032793493)) >>> 44
+  ((k.1.word.toUInt64 * 11400714819323198485) ^^^ (k.2.toUInt64 * 14313749767032793493)) >>> 48
 
 /-- con-leche: none — insert into the direct-mapped cache: the key evicts
 whatever held its slot.  Every entry kept was in the table, so a memo

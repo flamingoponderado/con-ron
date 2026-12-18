@@ -744,12 +744,14 @@ the level-substitution memo. -/
   let s ← get; pure s.memos.instLPC[k]?
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1135-1171 instLevelParamsXP — record a
-level-substitution answer. -/
+level-substitution answer.  The memo is a direct-mapped cache of `2^16` cells
+with the `instantiateList` cache's slots (`instLCacheIns`): its hit rate is
+about 1%, so a miss that costs one compare beats a growing hash table. -/
 @[noinline] def instLPSet (k : EIdx × Nat) (r : EIdx) : AM Unit := do
   let s ← get
   let mp := s.memos.instLPC
   let s := { s with memos := { s.memos with instLPC := ∅ } }
-  set { s with memos := { s.memos with instLPC := mp.insert k r } }
+  set { s with memos := { s.memos with instLPC := instLCacheIns mp k r } }
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1173-1177 instLevelParams — drop
 the level-substitution memo (it depends on `ks` and `us`). -/

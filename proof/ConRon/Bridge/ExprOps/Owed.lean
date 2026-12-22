@@ -283,11 +283,11 @@ theorem instLPSet_specA (f : Nat → Expr → Expr) (s₀ : AState) (h : EIdx) (
   vcgen [instLPSet] <;> subst_vars
   all_goals first
     | exact rfl
-    | exact MemoOK.insert hm rfl hk hr
-    | exact ⟨rfl, rfl, rfl, rfl, MemoOK.insert hm rfl hk hr⟩
-    | exact ⟨rfl, rfl, rfl, MemoOK.insert hm rfl hk hr⟩
-    | exact ⟨rfl, rfl, MemoOK.insert hm rfl hk hr⟩
-    | exact ⟨rfl, MemoOK.insert hm rfl hk hr⟩
+    | exact MemoOK.cacheIns hm rfl hk hr
+    | exact ⟨rfl, rfl, rfl, rfl, MemoOK.cacheIns hm rfl hk hr⟩
+    | exact ⟨rfl, rfl, rfl, MemoOK.cacheIns hm rfl hk hr⟩
+    | exact ⟨rfl, rfl, MemoOK.cacheIns hm rfl hk hr⟩
+    | exact ⟨rfl, MemoOK.cacheIns hm rfl hk hr⟩
 
 /-! ### Theorem 1 for `instLPGo` -/
 

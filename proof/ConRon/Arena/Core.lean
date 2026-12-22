@@ -1607,36 +1607,60 @@ def substConst0 (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
     | _ => pure h
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:922-938 Expr.substConstAll —
-substitute the level-monomorphic constant `n` by the *closed* term `r`
-everywhere, including under binders.  `fvar` annotations are not entered. -/
-def substConstAll (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
+the walk, memoized on the DAG: the `instantiateList` memo (keyed at cursor
+`0`) records each compound node's answer, so a shared subterm is substituted
+once.  con-leche walks the tree; the answers are the same terms. -/
+def substConstAllGo (n : NIdx) (r : EIdx) : Nat → EIdx → AM EIdx
   | 0, _ => fail (.internal "fuel exhausted: substConstAll")
   | fuel + 1, h => do
+    match ← instLGet (h, 0) with
+    | some x => pure x
+    | none =>
     match ← view h with
     | .const c us => do
       let el ← emptyLevels
       if c == n && us == el then pure r else pure h
     | .app f a => do
-      let f' ← substConstAll n r fuel f
-      let a' ← substConstAll n r fuel a
-      internE (.app f' a')
+      let f' ← substConstAllGo n r fuel f
+      let a' ← substConstAllGo n r fuel a
+      let x ← internE (.app f' a')
+      instLSet (h, 0) x
+      pure x
     | .lam ty b => do
-      let ty' ← substConstAll n r fuel ty
-      let b' ← substConstAll n r fuel b
-      internLamE ty' b'
+      let ty' ← substConstAllGo n r fuel ty
+      let b' ← substConstAllGo n r fuel b
+      let x ← internLamE ty' b'
+      instLSet (h, 0) x
+      pure x
     | .forallE ty b => do
-      let ty' ← substConstAll n r fuel ty
-      let b' ← substConstAll n r fuel b
-      internForallEE ty' b'
+      let ty' ← substConstAllGo n r fuel ty
+      let b' ← substConstAllGo n r fuel b
+      let x ← internForallEE ty' b'
+      instLSet (h, 0) x
+      pure x
     | .letE ty v b => do
-      let ty' ← substConstAll n r fuel ty
-      let v' ← substConstAll n r fuel v
-      let b' ← substConstAll n r fuel b
-      internE (.letE ty' v' b')
+      let ty' ← substConstAllGo n r fuel ty
+      let v' ← substConstAllGo n r fuel v
+      let b' ← substConstAllGo n r fuel b
+      let x ← internE (.letE ty' v' b')
+      instLSet (h, 0) x
+      pure x
     | .proj s i e => do
-      let e' ← substConstAll n r fuel e
-      internE (.proj s i e')
+      let e' ← substConstAllGo n r fuel e
+      let x ← internE (.proj s i e')
+      instLSet (h, 0) x
+      pure x
     | _ => pure h
+
+/-- con-leche: ConLeche/Kernel/CoreDefs.lean:922-938 Expr.substConstAll —
+substitute the level-monomorphic constant `n` by the *closed* term `r`
+everywhere, including under binders.  `fvar` annotations are not entered.
+The memo is fresh before and dropped after (it depends on `n` and `r`). -/
+def substConstAll (n : NIdx) (r : EIdx) (fuel : Nat) (h : EIdx) : AM EIdx := do
+  instLClear
+  let x ← substConstAllGo n r fuel h
+  instLClear
+  pure x
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:940-950 natOpCod — the pinned
 codomain of a structural-`Nat` operation: `Bool` for the comparisons, `Nat`
@@ -3379,6 +3403,58 @@ The peeled arguments are the spine range `args[s:i]`, which the substitution
 reads from its end — the same list con-leche's specification chain builds,
 the other way round. -/
 
+/-! ### β and ζ under an environment
+
+`betaEnvA fuel t env pend` reduces `mkAppN (t.instantiateList env') pend`, where `env'` is `env`
+read from its end (bound variable `j` is `env[env.size - 1 - j]`), without substituting at each
+step: a λ applied to a pending argument moves the argument into the environment, a `let` moves its
+substituted value there, and an application whose spine head is a λ queues its substituted
+arguments in front of the pending ones.  Anything else (or the fuel running out) is substituted
+once and applied to what is pending; the loop continues with that term.  Each step is a β or ζ
+step of the closed term (or no step), so the result answers what the term answers. -/
+
+/-- Queue the arguments of `t`'s application spine, each substituted, in front of `pend`. -/
+def pushSpine : Nat → Array EIdx → EIdx → List EIdx → AM (List EIdx)
+  | 0, _, _, _ => fail (.internal "fuel exhausted: pushSpine")
+  | fuel + 1, env, t, pend => do
+    if t.tag == ETag.app then
+      match ← view t with
+      | .app g a => do
+        let a' ← instantiateRevRange coreWalkFuel a env 0 env.size 0
+        pushSpine fuel env g (a' :: pend)
+      | _ => pure pend
+    else pure pend
+
+/-- The end of the walk: substitute once, apply what is pending. -/
+def betaEnvFin (t : EIdx) (env : Array EIdx) (pend : List EIdx) : AM WhnfStep := do
+  let e2 ← instantiateRevRange coreWalkFuel t env 0 env.size 0
+  let e3 ← mkAppN e2 pend
+  pure (.cont e3)
+
+def betaEnvA : Nat → EIdx → Array EIdx → List EIdx → AM WhnfStep
+  | 0, t, env, pend => betaEnvFin t env pend
+  | fuel + 1, t, env, pend => do
+    if t.tag == ETag.lam then
+      match pend with
+      | [] => betaEnvFin t env pend
+      | a :: rest =>
+        match ← viewBind t with
+        | none => failDanglingE
+        | some (_, body) => betaEnvA fuel body (env.push a) rest
+    else if t.tag == ETag.letE then
+      match ← view t with
+      | .letE _ v b => do
+        let v2 ← instantiateRevRange coreWalkFuel v env 0 env.size 0
+        betaEnvA fuel b (env.push v2) pend
+      | _ => betaEnvFin t env pend
+    else if t.tag == ETag.app then do
+      let h ← getAppFn coreWalkFuel t
+      if h.tag == ETag.lam then do
+        let pend' ← pushSpine coreWalkFuel env t pend
+        betaEnvA fuel h env pend'
+      else betaEnvFin t env pend
+    else betaEnvFin t env pend
+
 /-- con-leche: ConLeche/Cached/CoreC.lean:1150-1174 betaPeelI — peel a
 consecutive run of λ binders, their arguments the spine range `args[s:i]`,
 and substitute the whole run in ONE walk straight from the spine
@@ -3392,13 +3468,8 @@ def betaPeel (t : EIdx) (s : Nat) (args : Array EIdx) (i : Nat) :
       match ← viewBind t with
       | none => failDanglingE
       | some (_, body) => betaPeel body s args (i + 1)
-    else do
-      let e2 ← instantiateRevRange coreWalkFuel t args s i 0
-      let e3 ← mkAppNFrom e2 args i
-      pure (.cont e3)
-  else do
-    let e2 ← instantiateRevRange coreWalkFuel t args s i 0
-    pure (.cont e2)
+    else betaEnvA coreWalkFuel t (args.extract s i) (args.toList.drop i)
+  else betaEnvA coreWalkFuel t (args.extract s i) []
 termination_by args.size - i
 
 /-- con-leche: ConLeche/Cached/CoreC.lean:1176-1210 whnfAppI — the ι step of
@@ -3699,8 +3770,7 @@ def whnfCoreStep (mode : CheckMode) (r : CoreFnsA) (fe : IFEnv) (cheap : Bool)
   | .letE _ v b => do
     -- ζ, Lean's way (con-leche's task #342 S0: lets are stored as Lean
     -- stores them)
-    let e' ← instantiate1Fast coreWalkFuel b v 0
-    pure (.cont e')
+    betaEnvA coreWalkFuel b #[v] []
   | .bvar _ =>
     fail (.notImplemented "whnf beyond the supported fragment")
 
@@ -4003,12 +4073,40 @@ def openPisAtFvarsF (n : Nat) (e : EIdx) (i : Nat) :
   | some (fvs, acc, r) => pure (some (fvs, ← instantiateListFast coreWalkFuel r acc 0))
   | none => pure none
 
+/-- The loose-variable walks' memo is not consulted for the first `looseMemoBudget`
+compound nodes a walk finishes (con-leche skips its memo for nodes only one
+parent points to; small walks rarely meet a shared node, and a memo costs more
+than it saves there).  After that the walk memoises every compound node, so a
+shared DAG is walked at most `looseMemoBudget` nodes more than with the memo
+from the start. -/
+def looseMemoBudget : Nat := 1024
+
+/-- The walks' memo: the count of compound nodes finished while under budget, and
+the table (empty while under budget). -/
+abbrev LMemo := Nat × Std.HashMap (EIdx × Nat) Bool
+
+/-- A memo probe: no answer while under budget. -/
+@[inline] def lmFind (m : LMemo) (k : EIdx × Nat) : Option Bool :=
+  if m.1 < looseMemoBudget then none else m.2[k]?
+
+/-- Record an answer: while under budget only count it. -/
+@[inline] def lmIns (m : LMemo) (k : EIdx × Nat) (r : Bool) : LMemo :=
+  if m.1 < looseMemoBudget then (m.1 + 1, m.2) else (m.1, m.2.insert k r)
+
+/-- The empty memo. -/
+@[inline] def lmEmpty : LMemo := (0, ∅)
+
+theorem lmFind_some {m : LMemo} {k : EIdx × Nat} {r : Bool} (h : lmFind m k = some r) :
+    m.2[k]? = some r := by
+  unfold lmFind at h; split at h
+  · cases h
+  · exact h
+
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1629-1696 hasLooseBVarBXP
 Record one answer for `(e, i)` in the memo the walk hands back. -/
 @[inline] def hasLooseBVarBIns (e : EIdx) (i : Nat)
-    (r : Bool × Std.HashMap (EIdx × Nat) Bool) :
-    Bool × Std.HashMap (EIdx × Nat) Bool :=
-  (r.1, r.2.insert (e, i) r.1)
+    (r : Bool × LMemo) : Bool × LMemo :=
+  (r.1, lmIns r.2 (e, i) r.1)
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:1334-1347 Expr.hasLooseBVar
 con-leche: ConLeche/Kernel/CoreDefs.lean:1349-1367 Expr.hasLooseBVarB
@@ -4018,8 +4116,8 @@ per-call memo, as the cached walk has them: the cutoff stops the walk where
 the variable CANNOT occur, the memo shares a shared node's answer
 across the paths that reach it.  The memo is keyed by the node and the index,
 because the index shifts under binders. -/
-def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
-    Nat → EIdx → AM (Bool × Std.HashMap (EIdx × Nat) Bool)
+def hasLooseBVarBGo (memo : LMemo) (i : Nat) :
+    Nat → EIdx → AM (Bool × LMemo)
   | 0, _ => fail (.internal "fuel exhausted: hasLooseBVarB")
   | fuel + 1, h => do
     let bb ← bvarB fuel h
@@ -4031,7 +4129,7 @@ def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
     | .const _ _ => pure (false, memo)
     | .lit _ => pure (false, memo)
     | v =>
-      match memo[(h, i)]? with
+      match lmFind memo (h, i) with
       | some r => pure (r, memo)
       | none => do
         let r ← match v with
@@ -4061,7 +4159,7 @@ def hasLooseBVarBGo (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat) :
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1698-1702 hasLooseBVarBC
 The executed `hasLooseBVarB` (one memoized DAG walk). -/
 def hasLooseBVarBFast (i : Nat) (e : EIdx) : AM Bool := do
-  pure (← hasLooseBVarBGo ∅ i coreWalkFuel e).1
+  pure (← hasLooseBVarBGo lmEmpty i coreWalkFuel e).1
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1713-1726 hasLooseBVarInP
 con-leche: ConLeche/Cached/ExprOpsC.lean:1742-1795 hasLooseBVarInXP
@@ -4070,8 +4168,8 @@ no node is built.  The packed-bound cutoff (`bvarB ≤ d`: no loose variable at
 or above `d`) at every node; under a binder the window moves up by one.  The
 memo is `hasLooseBVarBGo`'s, keyed by the node and the window's base (`w` is
 fixed for the walk). -/
-def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
-    Nat → EIdx → AM (Bool × Std.HashMap (EIdx × Nat) Bool)
+def hasLooseBVarInGo (memo : LMemo) (w d : Nat) :
+    Nat → EIdx → AM (Bool × LMemo)
   | 0, _ => fail (.internal "fuel exhausted: hasLooseBVarIn")
   | fuel + 1, h => do
     let bb ← bvarB fuel h
@@ -4083,7 +4181,7 @@ def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
     | .const _ _ => pure (false, memo)
     | .lit _ => pure (false, memo)
     | v =>
-      match memo[(h, d)]? with
+      match lmFind memo (h, d) with
       | some r => pure (r, memo)
       | none => do
         let r ← match v with
@@ -4114,7 +4212,7 @@ def hasLooseBVarInGo (memo : Std.HashMap (EIdx × Nat) Bool) (w d : Nat) :
 The window query (one memoized DAG walk); an empty window asks nothing. -/
 def hasLooseBVarIn (d w : Nat) (e : EIdx) : AM Bool := do
   if w == 0 then pure false
-  else pure (← hasLooseBVarInGo ∅ w d coreWalkFuel e).1
+  else pure (← hasLooseBVarInGo lmEmpty w d coreWalkFuel e).1
 
 /-- con-leche: ConLeche/Kernel/CoreDefs.lean:1369-1376 structUsedLater
 **Field `j` is used by a later field** — the official `infer_proj`'s
@@ -4237,6 +4335,203 @@ def inferLamResult (ty bt : EIdx) (depth : Nat) : AM EIdx := do
   let ab ← abstract1Fast coreWalkFuel bt depth 0
   internForallEE ty ab
 
+/-- con-leche: ConLeche/Kernel/Core.lean:1217-1223 defeqArg
+con-leche: ConLeche/Cached/CoreC.lean:1289-1293 defeqArgI — **the argument check
+of a full-grade application** (official `infer_app`): the type of an
+`eagerReduce _ _` argument is compared with the domain in the eager tower
+(`CoreFnsA.defeqE`), every other argument's in the knot's own. -/
+def defeqArg (r : CoreFnsA) (depth : Nat) (a ta ty : EIdx) : AM Bool := do
+  if ← isEagerReduce a then r.defeqE depth ta ty else r.defeq depth ta ty
+
+
+/-! ### Inference under an environment (con-panqueque `DESIGN-ENVSUBST.md`)
+
+`inferEnvA r fuel d t vs eid c` infers the type of `t` with its loose bound variables
+substituted by `vs` (push order, the `instantiateListFast` convention) without building the
+substituted term where it can avoid it: a closed term, or one whose open part is at most
+`ienvDepthMax` deep, is substituted and inferred through the knot; otherwise `let`, `λ` and
+application are walked with the substitution carried in `vs`.  Results are cached for the call,
+keyed by (term, environment id), a fresh id per push (an id also fixes the depth).  Theorem 1:
+`Bridge/Core/Walks/EnvInfer.lean` `inferEnvA_spec`. -/
+
+/-- The per-call state: the result cache (keyed by term and environment id; an id fixes its
+environment and its depth), the open-depth memo, the next environment id. -/
+structure IEnvCall where
+  cache : Std.HashMap (EIdx × Nat) EIdx := {}
+  depth : Std.HashMap EIdx Nat := {}
+  next : Nat := 1
+
+/-- Terms whose open part is at most this deep are substituted (the old path). -/
+def ienvDepthMax : Nat := 128
+
+mutual
+
+/-- The depth of `t`'s open part (0 for a closed term), capped at `ienvDepthMax + 1` ("deep"),
+memoized in the state's open-depth memo (`odC`, kept for the whole declaration).  It reads the
+store and writes only that memo: it only steers the choice between the two paths, so nothing
+about its answer needs proof. -/
+def ienvOdGo (fuel : Nat) (t : EIdx) : AM Nat :=
+  match fuel with
+  | 0 => pure (ienvDepthMax + 1)
+  | fuel + 1 => do
+    if ← instListCutoff t 0 then pure 0
+    else
+      match ← odGet t with
+      | some v => pure v
+      | none => do
+        let k ←
+          match ← view t with
+          | .app f a => ienvOdArm2 fuel f a
+          | .lam ty b => ienvOdArm2 fuel ty b
+          | .forallE ty b => ienvOdArm2 fuel ty b
+          | .letE ty v b => ienvOdArm3 fuel ty v b
+          | .proj _ _ e => ienvOdGo fuel e
+          | _ => pure 0
+        let r := min (k + 1) (ienvDepthMax + 1)
+        odSet t r
+        pure r
+termination_by (fuel, 0)
+
+/-- Two children: the second is skipped once the first is past `ienvDepthMax`. -/
+def ienvOdArm2 (fuel : Nat) (x y : EIdx) : AM Nat := do
+  let k1 ← ienvOdGo fuel x
+  if k1 > ienvDepthMax then pure k1
+  else do
+    let k2 ← ienvOdGo fuel y
+    pure (max k1 k2)
+termination_by (fuel, 1)
+
+/-- Three children. -/
+def ienvOdArm3 (fuel : Nat) (x y z : EIdx) : AM Nat := do
+  let k1 ← ienvOdGo fuel x
+  if k1 > ienvDepthMax then pure k1
+  else do
+    let k2 ← ienvOdGo fuel y
+    let k12 := max k1 k2
+    if k12 > ienvDepthMax then pure k12
+    else do
+      let k3 ← ienvOdGo fuel z
+      pure (max k12 k3)
+termination_by (fuel, 1)
+
+end
+
+theorem ienvOdGo_zero (t : EIdx) :
+    ienvOdGo 0 t = pure (ienvDepthMax + 1) := by
+  rw [ienvOdGo]
+
+theorem ienvOdGo_succ (fuel : Nat) (t : EIdx) :
+    ienvOdGo (fuel + 1) t = (do
+      if ← instListCutoff t 0 then pure 0
+      else
+        match ← odGet t with
+        | some v => pure v
+        | none => do
+          let k ←
+            match ← view t with
+            | .app f a => ienvOdArm2 fuel f a
+            | .lam ty b => ienvOdArm2 fuel ty b
+            | .forallE ty b => ienvOdArm2 fuel ty b
+            | .letE ty v b => ienvOdArm3 fuel ty v b
+            | .proj _ _ e => ienvOdGo fuel e
+            | _ => pure 0
+          let r := min (k + 1) (ienvDepthMax + 1)
+          odSet t r
+          pure r) := by
+  rw [ienvOdGo]
+
+/-- Is the head of `h`'s application spine certainly not a bound variable?  (`false` when unsure.) -/
+def spineNoBVar (st : EStore) : Nat → EIdx → Bool
+  | 0, _ => false
+  | fuel + 1, h =>
+    match st.view h with
+    | some (.app g _) => spineNoBVar st fuel g
+    | some (.bvar _) => false
+    | some _ => true
+    | none => false
+
+/-- The argument `defeqArg` reads (only for its `eagerReduce _ _` shape): the open argument when
+its spine head is certainly not a bound variable, the substituted one otherwise. -/
+def envArgChk (a : EIdx) (vs : Array EIdx) : AM EIdx := do
+  if spineNoBVar (← get).store coreWalkFuel a then pure a
+  else instantiateListFast coreWalkFuel a vs 0
+
+/-- One node of the walk under an environment, with the recursive call `rec` as a parameter:
+`let`, `λ` and application are walked, anything else is substituted and inferred through the
+knot. -/
+def inferEnvStep (r : CoreFnsA)
+    (rec : Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall))
+    (d : Nat) (t : EIdx) (vs : Array EIdx) (eid : Nat) (c : IEnvCall) :
+    AM (EIdx × IEnvCall) := do
+  match ← view t with
+  | .letE ty v b => do
+    let ty2 ← instantiateListFast coreWalkFuel ty vs 0
+    let tty ← r.infer d ty2
+    let w ← r.whnf d tty
+    if w.tag == ETag.sort then do
+      let (tv, c) ← rec d v vs eid c
+      if !(← r.defeq d tv ty2) then fail (.invalid "let value type mismatch")
+      else do
+        let v2 ← instantiateListFast coreWalkFuel v vs 0
+        rec d b (vs.push v2) c.next { c with next := c.next + 1 }
+    else fail (.invalid "expected a sort")
+  | .lam ty body => do
+    let ty2 ← instantiateListFast coreWalkFuel ty vs 0
+    let tty ← r.infer d ty2
+    let w ← r.whnf d tty
+    if w.tag == ETag.sort then do
+      let fv ← internFVarE d ty2
+      let (bt, c) ← rec (d + 1) body (vs.push fv) c.next { c with next := c.next + 1 }
+      let res ← inferLamResult ty2 bt d
+      pure (res, c)
+    else fail (.invalid "expected a sort")
+  | .app f a => do
+    let (tf, c) ← rec d f vs eid c
+    let w ← r.whnf d tf
+    if w.tag == ETag.forallE then
+      match ← viewBind w with
+      | none => failDanglingE
+      | some (dom, body) => do
+        let (ta, c) ← rec d a vs eid c
+        -- `defeqArg` reads only whether the argument is an `eagerReduce _ _` application: the
+        -- open argument answers the same when its spine head is not a bound variable
+        let aChk ← envArgChk a vs
+        if !(← defeqArg r d aChk ta dom) then fail (.invalid "application type mismatch")
+        else if ← instListCutoff body 0 then pure (body, c)
+        else do
+          let ac ← instantiateListFast coreWalkFuel a vs 0
+          let res ← instantiate1Fast coreWalkFuel body ac 0
+          pure (res, c)
+    else fail (.invalid "function expected")
+  | _ => do
+    let ct ← instantiateListFast coreWalkFuel t vs 0
+    let res ← r.infer d ct
+    pure (res, c)
+
+/-- Inference under an environment. -/
+def inferEnvA (r : CoreFnsA) :
+    Nat → Nat → EIdx → Array EIdx → Nat → IEnvCall → AM (EIdx × IEnvCall)
+  | 0, _, _, _, _, _ => fail (.internal "fuel exhausted: inferEnv")
+  | fuel + 1, d, t, vs, eid, c => do
+    if vs.size == 0 then
+      let res ← r.infer d t
+      pure (res, c)
+    else if ← instListCutoff t 0 then
+      let res ← r.infer d t
+      pure (res, c)
+    else do
+      let od ← ienvOdGo coreWalkFuel t
+      if od ≤ ienvDepthMax then do
+        let ct ← instantiateListFast coreWalkFuel t vs 0
+        let res ← r.infer d ct
+        pure (res, c)
+      else
+        match c.cache[(t, eid)]? with
+        | some x => pure (x, c)
+        | none => do
+          let (x, c) ← inferEnvStep r (inferEnvA r fuel) d t vs eid c
+          pure (x, { c with cache := c.cache.insert (t, eid) x })
+
 /-! ### The binder telescopes
 
 DESIGN §8.6 items 11 and 12.  con-leche's cached tier keeps four
@@ -4280,8 +4575,8 @@ infer it, and hand the outward rebuild its starting point. The cited function's 
 which slot `r.infer` is here (`CoreFnsA.ioView`). -/
 def inferLamsLeaf (r : CoreFnsA) (d : Nat) (t : EIdx) (k : Nat)
     (fvs : Array EIdx) (stk : Array EIdx) : AM EIdx := do
-  let ob ← instantiateListFast coreWalkFuel t fvs 0
-  let bt ← r.infer (d + k) ob
+  -- the residual's type under the environment `fvs` (con-panqueque `DESIGN-ENVSUBST.md`)
+  let (bt, _) ← inferEnvA r coreWalkFuel (d + k) t fvs 0 {}
   let cur ← abstractRangeFast coreWalkFuel bt d k 0
   inferLamsOut d stk stk.size cur
 
@@ -4330,8 +4625,8 @@ which slot `r.infer` is here (`CoreFnsA.ioView`). -/
 def inferPisLeaf (r : CoreFnsA) (fe : IFEnv) (d : Nat)
     (t : EIdx) (k : Nat) (fvs : Array EIdx) (stk : Array LIdx) :
     AM EIdx := do
-  let ob ← instantiateListFast coreWalkFuel t fvs 0
-  let bt ← r.infer (d + k) ob
+  -- the residual's type under the environment `fvs` (con-panqueque `DESIGN-ENVSUBST.md`)
+  let (bt, _) ← inferEnvA r coreWalkFuel (d + k) t fvs 0 {}
   let v ← ensureSort r fe (d + k) bt
   let iv ← inferPisOut stk stk.size v
   internSortE iv
@@ -4399,14 +4694,6 @@ inferSpine_sound` and `:1576 inferSpine_sound_body`.
 The `whnf` re-entry at a non-∀ head is where the chained clause's own `whnf`
 sits, and it RESETS the accumulator, because the reduct is already the opened
 type. -/
-
-/-- con-leche: ConLeche/Kernel/Core.lean:1196-1202 defeqArg
-con-leche: ConLeche/Cached/CoreC.lean:1332-1336 defeqArgI — **the argument check
-of a full-grade application** (official `infer_app`): the type of an
-`eagerReduce _ _` argument is compared with the domain in the eager tower
-(`CoreFnsA.defeqE`), every other argument's in the knot's own. -/
-def defeqArg (r : CoreFnsA) (depth : Nat) (a ta ty : EIdx) : AM Bool := do
-  if ← isEagerReduce a then r.defeqE depth ta ty else r.defeq depth ta ty
 
 /-- con-leche: ConLeche/Cached/CoreC.lean:1338-1368 inferSpineI — walk the
 head's type down the argument vector at the FULL grade. The cited function's `io` flag is
@@ -4588,8 +4875,10 @@ def inferBody (r : CoreFnsA) (fe : IFEnv) :
       if !(← r.defeq depth tv ty) then
         fail (.invalid "let value type mismatch")
       else do
-        let ob ← instantiate1Fast coreWalkFuel b v 0
-        r.infer depth ob
+        -- the body under the environment `[v]` (con-panqueque `DESIGN-ENVSUBST.md`): the
+        -- type of `b.instantiate1 v` without building it where that can be avoided
+        let res ← inferEnvA r coreWalkFuel depth b #[v] 0 {}
+        pure res.1
     | .bvar _ =>
       fail (.notImplemented "inferType beyond the supported fragment")
 

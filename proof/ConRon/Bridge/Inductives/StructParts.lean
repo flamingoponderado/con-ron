@@ -45,21 +45,23 @@ open ConLeche ConRon.Arena ConRon.Bridge
 /-- con-leche: ConLeche/Kernel/Inductives/StructParts.lean:171-172 LooseBVarMemoInv
 The `(handle, cursor)`-keyed memo of `hasLooseBVarB`: every recorded answer is
 the real one at the key's own cursor. -/
-def LooseMemoOK (tbl : Std.HashMap (EIdx × Nat) Bool) (st : EStore) : Prop :=
-  ∀ (k : EIdx × Nat) (r : Bool), tbl[k]? = some r →
+def LooseMemoOK (tbl : Arena.LMemo) (st : EStore) : Prop :=
+  ∀ (k : EIdx × Nat) (r : Bool), tbl.2[k]? = some r →
     ∃ e, denoteE st k.1 = some e ∧ r = Expr.hasLooseBVarB k.2 e
 
 /-- con-leche: none — the empty memo is sound. -/
-theorem LooseMemoOK.empty {st : EStore} : LooseMemoOK ∅ st := by
-  intro k r h; simp at h
+theorem LooseMemoOK.empty {st : EStore} : LooseMemoOK Arena.lmEmpty st := by
+  intro k r h; simp [Arena.lmEmpty] at h
 
 /-- con-leche: ConLeche/Kernel/Inductives/StructParts.lean:177-189
 LooseBVarMemoInv.insert — recording a TRUE answer keeps the memo sound.  This
 is `Arena.hasLooseBVarBIns` read as an invariant step. -/
-theorem LooseMemoOK.insert {tbl : Std.HashMap (EIdx × Nat) Bool} {st : EStore}
+theorem LooseMemoOK.insert {tbl : Arena.LMemo} {st : EStore}
     (hm : LooseMemoOK tbl st) {h : EIdx} {i : Nat} {hP : Expr} {r : Bool}
     (hd : denoteE st h = some hP) (heq : r = Expr.hasLooseBVarB i hP) :
-    LooseMemoOK (tbl.insert (h, i) r) st := by
+    LooseMemoOK (Arena.lmIns tbl (h, i) r) st := by
+  unfold Arena.lmIns; split
+  · exact hm
   intro k r' hk
   rw [Std.HashMap.getElem?_insert] at hk
   split at hk
@@ -365,7 +367,7 @@ so a hit is discharged by the invariant itself (`hit`) and a miss by
 `LooseMemoOK.insert` (`fin`); the early return is
 `Bridge/ExprOps/Ranges.lean`'s `bvarB_run` (closed) read through
 `bvarB_pstep` plus `hasLooseBVarB_cut`. -/
-theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
+theorem hasLooseBVarBGo_spec (memo : Arena.LMemo) (i : Nat)
     (fuel : Nat) (h : EIdx) (hP : Expr) :
     PSpec (fun st => denoteE st h = some hP ∧ LooseMemoOK memo st)
       (Arena.hasLooseBVarBGo memo i fuel h)
@@ -385,11 +387,11 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
     have hd1 : denoteE s₁.store h = some hP := by rw [hst0]; exact hd
     have hm1 : LooseMemoOK memo s₁.store := by rw [hst0]; exact hm
     -- the shared tail: record the answer in the memo and stop
-    have fin : ∀ {s₂ s₃ : AState} {y r' : Bool × Std.HashMap (EIdx × Nat) Bool},
+    have fin : ∀ {s₂ s₃ : AState} {y r' : Bool × Arena.LMemo},
         PStep s₁ s₂ → y.1 = Expr.hasLooseBVarB i hP →
         LooseMemoOK y.2 s₂.store →
         (pure (Arena.hasLooseBVarBIns h i y) :
-            AM (Bool × Std.HashMap (EIdx × Nat) Bool)) s₂ = .ok (r', s₃) →
+            AM (Bool × Arena.LMemo)) s₂ = .ok (r', s₃) →
         PStep s₀ s₃ ∧ r'.1 = Expr.hasLooseBVarB i hP ∧
           LooseMemoOK r'.2 s₃.store := by
       intro s₂ s₃ y r' hs hy hmy hz
@@ -398,15 +400,15 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
         LooseMemoOK.insert hmy (denote_ext hd1 hs.ext) hy⟩
     -- the shared memo HIT: the invariant is exactly what makes it sound
     have hit : ∀ {s₃ : AState} {r₀ : Bool}
-        {r' : Bool × Std.HashMap (EIdx × Nat) Bool},
-        memo[(h, i)]? = some r₀ →
-        (pure ((r₀, memo) : Bool × Std.HashMap (EIdx × Nat) Bool) :
-            AM (Bool × Std.HashMap (EIdx × Nat) Bool)) s₁ = .ok (r', s₃) →
+        {r' : Bool × Arena.LMemo},
+        Arena.lmFind memo (h, i) = some r₀ →
+        (pure ((r₀, memo) : Bool × Arena.LMemo) :
+            AM (Bool × Arena.LMemo)) s₁ = .ok (r', s₃) →
         PStep s₀ s₃ ∧ r'.1 = Expr.hasLooseBVarB i hP ∧
           LooseMemoOK r'.2 s₃.store := by
       intro s₃ r₀ r' hlk hz
       obtain ⟨rfl, rfl⟩ := AM.pure_ok hz
-      obtain ⟨e, he, hre⟩ := hm1 (h, i) r₀ hlk
+      obtain ⟨e, he, hre⟩ := hm1 (h, i) r₀ (Arena.lmFind_some hlk)
       obtain rfl := Option.some.inj (hd1.symm.trans he)
       exact ⟨hstep0, hre, hm1⟩
     split at h2
@@ -440,7 +442,7 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
         exact ⟨hstep0, by rw [Expr.hasLooseBVarB]; split <;> rfl, hm1⟩
       case app f a =>
         obtain ⟨ef, ea, rfl, hf, ha⟩ := denote_app_inv hok1.wf hw hd1
-        cases hlk : memo[(h, i)]? with
+        cases hlk : Arena.lmFind memo (h, i) with
         | some r₀ => rw [hlk] at h3; exact hit hlk h3
         | none =>
           rw [hlk] at h3
@@ -463,7 +465,7 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
             exact fin hsA (by simp [hasLooseBVarB_app hc, ← hrA']) hmA hz
       case lam ty b =>
         obtain ⟨et, eb, rfl, hty, hbd⟩ := denote_lam_inv hok1.wf hw hd1
-        cases hlk : memo[(h, i)]? with
+        cases hlk : Arena.lmFind memo (h, i) with
         | some r₀ => rw [hlk] at h3; exact hit hlk h3
         | none =>
           rw [hlk] at h3
@@ -486,7 +488,7 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
             exact fin hsA (by simp [hasLooseBVarB_lam hc, ← hrA']) hmA hz
       case forallE ty b =>
         obtain ⟨et, eb, rfl, hty, hbd⟩ := denote_forallE_inv hok1.wf hw hd1
-        cases hlk : memo[(h, i)]? with
+        cases hlk : Arena.lmFind memo (h, i) with
         | some r₀ => rw [hlk] at h3; exact hit hlk h3
         | none =>
           rw [hlk] at h3
@@ -510,7 +512,7 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
       case letE lt lv lb =>
         obtain ⟨et, ev, eb, rfl, hty, hval, hbd⟩ :=
           denote_letE_inv hok1.wf hw hd1
-        cases hlk : memo[(h, i)]? with
+        cases hlk : Arena.lmFind memo (h, i) with
         | some r₀ => rw [hlk] at h3; exact hit hlk h3
         | none =>
           rw [hlk] at h3
@@ -545,7 +547,7 @@ theorem hasLooseBVarBGo_spec (memo : Std.HashMap (EIdx × Nat) Bool) (i : Nat)
             exact fin hsA (by simp [hasLooseBVarB_letE hc, ← hrA']) hmA hz
       case proj pn pk psub =>
         obtain ⟨nm, es, rfl, _, hsub⟩ := denote_proj_inv hok1.wf hw hd1
-        cases hlk : memo[(h, i)]? with
+        cases hlk : Arena.lmFind memo (h, i) with
         | some r₀ => rw [hlk] at h3; exact hit hlk h3
         | none =>
           rw [hlk] at h3
@@ -568,7 +570,7 @@ theorem hasLooseBVarBFast_spec (i : Nat) (e : EIdx) (eP : Expr) :
   simp only [Arena.hasLooseBVarBFast] at hrun
   obtain ⟨p, s₁, h1, h2⟩ := AM.bind_ok hrun
   obtain ⟨hstep, hr, _⟩ :=
-    hasLooseBVarBGo_spec ∅ i Arena.coreWalkFuel e eP s₀ s₁ p hok
+    hasLooseBVarBGo_spec Arena.lmEmpty i Arena.coreWalkFuel e eP s₀ s₁ p hok
       ⟨hd, LooseMemoOK.empty⟩ h1
   obtain ⟨rfl, rfl⟩ := AM.pure_ok h2
   exact ⟨hstep, hr⟩

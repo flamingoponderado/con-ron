@@ -196,9 +196,9 @@ theorem whnfStuck_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
       StepPost eager env fe d s₀ (mStep .verified eager env c d (.app f a))
         (.done i) s₀ := by
     intro hm
-    exact ⟨hok, Ext.refl _, rfl, .done (.app f a), by simp [denoteStep, hden], hw,
+    exact ⟨hok, Ext.refl _, rfl, .done (.app f a), by simp [denoteStep, hden], hw, .done (.app f a),
       by show mStep .verified eager env c d (.app f a) = _
-         rw [mStep_stuck hh]; exact hm⟩
+         rw [mStep_stuck hh]; exact hm, rfl⟩
   have hnone : ConLeche.Cached.iotaTarget env (Expr.app f a).getAppFn = none →
       ⦃fun s => s = s₀⦄ (pure (.done i) : AM ConRon.Arena.WhnfStep)
       ⦃fun r s' => StepPost eager env fe d s₀
@@ -276,7 +276,7 @@ theorem whnfStuck_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
               vcgen
               subst_vars
               refine ⟨hok3, hx3, hp3, .done (.app f a), by simp [denoteStep, denote_ext hden hx3],
-                hw, ?_⟩
+                hw, .done (.app f a), ?_, rfl⟩
               show mStep .verified eager env c d (.app f a) = _
               rw [mStep_stuck hh, mWA_stuck hh, ho]
               dsimp only
@@ -302,7 +302,8 @@ theorem whnfStuck_spec {fuel : Nat} (henv : ConLeche.EnvWF env)
                   .cont (Expr.mkAppN E2 ((Expr.app f a).getAppArgs.drop (mI + 1))),
                   by simp [denoteStep, hrel _ _ hdE2 hrest],
                   Expr.WScoped.mkAppN hwE2 (fun x hx => hwL x (List.mem_of_mem_drop hx)),
-                  ?_⟩
+                  .cont (Expr.mkAppN E2 ((Expr.app f a).getAppArgs.drop (mI + 1))), ?_,
+                  StepRef.refl _⟩
                 show mStep .verified eager env c d (.app f a) = _
                 rw [mStep_stuck hh, mWA_stuck hh, ho]
                 dsimp only
@@ -364,7 +365,7 @@ theorem whnfCoreStep_spec {fe : IFEnv} {fuel : Nat}
     subst he0
     vcgen
     subst_vars
-    exact ⟨hok, Ext.refl _, rfl, .done e, by simp [denoteStep, hden], hw, hst⟩
+    exact ⟨hok, Ext.refl _, rfl, .done e, by simp [denoteStep, hden], hw, .done e, hst, rfl⟩
   cases v with
   | fvar k t =>
     obtain ⟨t', rfl, _⟩ := denote_fvar_inv hwf hv hden
@@ -390,13 +391,16 @@ theorem whnfCoreStep_spec {fe : IFEnv} {fuel : Nat}
     have hws : Expr.WScoped d ew ∧ Expr.WScoped d eb := by
       simp only [Expr.WScoped] at hw; exact ⟨hw.2.1, hw.2.2⟩
     dsimp only
-    refine triple_seq (instantiate1Fast_ok_spec s₀ b w eb ew hok hdb hdw) ?_
-    rintro e' s1 ⟨hok1, hx1, hp1, hde'⟩
-    vcgen
-    subst_vars
-    exact ⟨hok1, hx1, hp1, .cont (eb.instantiate1 ew),
-      by simp [denoteStep, hde'],
-      Expr.WScoped.instantiate1_gen hws.1 0 hws.2, rfl⟩
+    have hvec : ExprOps.InstLVec s₀.store #[w] [ew] := by
+      simp [ExprOps.InstLVec, Frontend.denoteEList, hdw]
+    have hwb1 : Expr.WScoped d (eb.instantiateList [ew]) := by
+      rw [ConLeche.instList_single]; exact Expr.WScoped.instantiate1_gen hws.1 0 hws.2
+    refine triple_mono (betaEnvA_spec d coreWalkFuel b #[w] [] s₀ eb [ew] [] hok hdb hvec rfl hwb1
+      (by simp)) ?_
+    rintro r s' ⟨h1, h2, h3, X, hX, hwX, hR⟩
+    refine ⟨h1, h2, h3, .cont X, hX, hwX, .cont (eb.instantiate1 ew), rfl, fun c' => ?_⟩
+    have := hR c'
+    simpa [Expr.mkAppN, ConLeche.instList_single] using this
   | proj sn k pe =>
     obtain ⟨nm, es, rfl, hsn, hpe⟩ := denote_proj_inv hwf hv hden
     have hwes : Expr.WScoped d es := by simpa [Expr.WScoped] using hw
@@ -430,14 +434,15 @@ theorem whnfCoreStep_spec {fe : IFEnv} {fuel : Nat}
       vcgen
       subst_vars
       exact ⟨hok2, hx02, hp02, .done (.proj nm k es),
-        by simp [denoteStep, denote_ext hden hx02], hw, mStep_proj_none hs' hr'⟩
+        by simp [denoteStep, denote_ext hden hx02], hw, .done (.proj nm k es),
+        mStep_proj_none hs' hr', rfl⟩
     | some m =>
       simp only [denoteEO, Option.map_eq_some_iff] at hov
       obtain ⟨M, hdM, rfl⟩ := hov
       vcgen
       subst_vars
       exact ⟨hok2, hx02, hp02, .cont M, by simp [denoteStep, hdM], hwov M rfl,
-        mStep_proj_some hs' hr'⟩
+        .cont M, mStep_proj_some hs' hr', StepRef.refl _⟩
   | app f a =>
     dsimp only
     obtain ⟨ef, ea, rfl, _, _⟩ := denote_app_inv hwf hv hden
@@ -472,8 +477,8 @@ theorem whnfCoreStep_spec {fe : IFEnv} {fuel : Nat}
     refine triple_mono (whnfApp_carry henv hsim d sp.2.1 sp.2.2
       (Expr.app ef ea).getAppFn (Expr.app ef ea).getAppArgs _ vh hv'.1 hv'.2
       (vh == sp.1) 0 s2 Vh rfl hok2 hctx hdv hwv hh1 hh2 hsame) ?_
-    rintro r s' ⟨hck, hx, hp, R, hdR, hwR, hF⟩
-    refine ⟨hck, hx2.trans hx, by rw [hp, hp2], R, hdR, hwR, ?_⟩
+    rintro r s' ⟨hck, hx, hp, R, hdR, hwR, R0, hF, hRf⟩
+    refine ⟨hck, hx2.trans hx, by rw [hp, hp2], R, hdR, hwR, R0, ?_, hRf⟩
     exact mStep_app hF0 (by simpa using hF)
 
 /-! ## 4. The loop and its memo policy (con-leche's task #572)
@@ -580,6 +585,14 @@ theorem PendH.cont {c : Bool} {d : Nat} {st : EStore} {pend : Array EIdx} {E E' 
   intro k hk
   obtain ⟨K, hK, hw, hans⟩ := h k hk
   exact ⟨K, hK, hw, fun V hG => hans V (whnfCore_of_mStep_cont hs hG)⟩
+
+/-- con-leche: none — the keys answer what a `WR`-later term answers. -/
+theorem PendH.wr {c : Bool} {d : Nat} {st : EStore} {pend : Array EIdx} {E E' : Expr}
+    (h : PendH eager env c d st pend E) (hr : ConLeche.WR .verified eager env c d E E') :
+    PendH eager env c d st pend E' := by
+  intro k hk
+  obtain ⟨K, hK, hw, hans⟩ := h k hk
+  exact ⟨K, hK, hw, fun V hV => hans V (hr V hV)⟩
 
 /-- con-leche: ConLeche/Verify/Cached/DiscC4.lean PendOK.pushCheap — the
 cheap keys past a step: kept (the term joining them) past a step the two
@@ -851,13 +864,19 @@ theorem whnfCoreLoop_spec {fe : IFEnv} {fuel : Nat}
       | none =>
         dsimp only
         refine triple_seq (whnfCoreStep_spec henv hsim c s₀ d hh i E hok hden hdh hw) ?_
-        rintro st s3 ⟨hok3, hx3, hp3, R, hdR, hwR, hF1⟩
+        rintro st s3 ⟨hok3, hx3, hp3, R, hdR, hwR, R0, hF1, hRf⟩
         have hden3 := denote_ext hden hx3
         have hdh3 := denote_ext hdh hx3
         cases st with
         | done v =>
           simp only [denoteStep, Option.map_eq_some_iff] at hdR
           obtain ⟨V, hdV, rfl⟩ := hdR
+          obtain ⟨V0, rfl⟩ : ∃ V0, R0 = .done V0 := by
+            cases R0 with
+            | done V0 => exact ⟨V0, rfl⟩
+            | cont _ => exact hRf.elim
+          have hV0 : V = V0 := (show V0 = V from hRf).symm
+          subst hV0
           have hM := whnfCore_of_mStep_done hF1
           dsimp only
           simp only [ite_pure_bind, pure_bind]
@@ -903,14 +922,19 @@ theorem whnfCoreLoop_spec {fe : IFEnv} {fuel : Nat}
         | cont e' =>
           simp only [denoteStep, Option.map_eq_some_iff] at hdR
           obtain ⟨E', hdE', rfl⟩ := hdR
+          obtain ⟨E0, rfl⟩ : ∃ E0, R0 = .cont E0 := by
+            cases R0 with
+            | cont E0 => exact ⟨E0, rfl⟩
+            | done _ => exact hRf.elim
+          have hW : ∀ c', ConLeche.WR .verified eager env c' d E0 E' := hRf
           dsimp only
           simp only [ite_pure_bind, pure_bind]
           refine triple_mono (whnfCoreLoop_spec henv hsim c d n s3 e' E' _ _ hok3 hdE' hwR
-            (((hp.ext hx3).pushKey _ hden3 hw).cont hF1)
-            ((hpc.ext hx3).pushCheapKey _ hok3.state.wf hden3 hdh3 hw hF1)) ?_
+            ((((hp.ext hx3).pushKey _ hden3 hw).cont hF1).wr (hW c))
+            (((hpc.ext hx3).pushCheapKey _ hok3.state.wf hden3 hdh3 hw hF1).wr (hW true))) ?_
           rintro r s' ⟨hck, hx, hp', v, hdv, hwv, hF2⟩
           exact ⟨hck, hx3.trans hx, by rw [hp', hp3], v, hdv, hwv,
-            whnfCore_of_mStep_cont hF1 hF2⟩
+            whnfCore_of_mStep_cont hF1 (hW c v hF2)⟩
 
 /-- con-leche: ConLeche/Verify/Cached/DiscC4.lean whnfCoreBodyC_spec —
 **THEOREM 1 for `whnfCoreBody`**: the loop at its own budget, with no key

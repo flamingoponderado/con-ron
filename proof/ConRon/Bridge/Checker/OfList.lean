@@ -298,7 +298,7 @@ theorem ofListProofsAt_run {cn : NIdx} {nm : ConLeche.Name} {val : EIdx} {v : Ex
       PinsOK s → denoteN s.store.ns cn = some nm → denoteE s.store val = some v →
       Frontend.denoteEList s.store ps = some Ps →
       Arena.ofListProofsAt cn val ps s = .ok (out, s') →
-      Frontend.IStepS s s' ∧
+      SCStep s s' ∧
         Frontend.denoteEList s'.store out = some (Ps.map (Expr.substConstAll nm v)) := by
   intro ps
   induction ps with
@@ -308,7 +308,7 @@ theorem ofListProofsAt_run {cn : NIdx} {nm : ConLeche.Name} {val : EIdx} {v : Ex
     subst hd
     simp only [Arena.ofListProofsAt] at hr
     obtain ⟨rfl, rfl⟩ := AM.pure_ok hr
-    exact ⟨Frontend.IStepS.refl hst, rfl⟩
+    exact ⟨SCStep.refl hst, rfl⟩
   | cons p ps ih =>
     intro Ps out s s' hst hp hn hv hd hr
     obtain ⟨P, Ps', hP, hPs, rfl⟩ := denoteEList_cons hd
@@ -629,7 +629,7 @@ theorem checkOfListLoop_bridge {env : Env} {fe : IFEnv}
     obtain ⟨sps, s1, g1, r1⟩ := AM.bind_ok hrun
     obtain ⟨hs1, hsp⟩ := ofListProofsAt_run _ _ hck.state hck.pins hn hv
       (ofListProofsOf_denote hq hiso) g1
-    have c1 := CoreStep.of_istep hck hs1
+    have c1 := CoreStep.of_scstep hck hs1
     obtain ⟨g, s2, g2, r2⟩ := AM.bind_ok r1
     obtain ⟨c2, rfl⟩ := ofListPinGuard_run c1.ok
       ((PinsDenote.mono c1.ext [p] [q] ⟨hq, trivial⟩).1) hiso

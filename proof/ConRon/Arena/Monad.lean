@@ -105,11 +105,15 @@ structure Memos where
   instLPLC : Std.HashMap LIdx LIdx
   /-- The same at a universe-argument LIST handle, for the `.const` arm. -/
   instLPLsC : Std.HashMap LsIdx LsIdx
+  /-- con-panqueque `DESIGN-ENVSUBST.md`: the open-depth memo of the inference under an
+  environment (`ienvOdGo`).  Its values only steer which of two paths `inferEnvA` takes, so no
+  invariant is kept about them; it is never cleared within a declaration. -/
+  odC : Std.HashMap EIdx Nat
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:489-492 instantiate1C — every
 walk starts from the empty memo (a cached walk's memo starts `none`), so this is
 what a top-level entry installs. -/
-def Memos.empty : Memos := ⟨∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅⟩
+def Memos.empty : Memos := ⟨∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅, ∅⟩
 
 instance : Inhabited Memos := ⟨Memos.empty⟩
 
@@ -658,13 +662,28 @@ the `instantiateList` memo. -/
 @[inline] def instLGet (k : EIdx × Nat) : AM (Option EIdx) := do
   let s ← get; pure s.memos.instLC[k]?
 
+/-- con-leche: none — the `instantiateList` memo is a direct-mapped cache of
+`2^16` cells: a key lives only in its slot, the top 16 bits of a multiplicative
+mix of the handle word and the offset (con-panqueque's
+`pancake/checker_pool.pnk` computes the same word).  Its hit rate is about 5%,
+so a cache whose miss costs one compare beats a growing hash table. -/
+def instLSlot (k : EIdx × Nat) : UInt64 :=
+  ((k.1.word.toUInt64 * 11400714819323198485) ^^^ (k.2.toUInt64 * 14313749767032793493)) >>> 48
+
+/-- con-leche: none — insert into the direct-mapped cache: the key evicts
+whatever held its slot.  Every entry kept was in the table, so a memo
+invariant over entries survives (`MemoOK_instLCacheIns`). -/
+def instLCacheIns (mp : Std.HashMap (EIdx × Nat) EIdx) (k : EIdx × Nat) (r : EIdx) :
+    Std.HashMap (EIdx × Nat) EIdx :=
+  (mp.filter fun k' _ => instLSlot k' != instLSlot k).insert k r
+
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:593-629 instantiateListXP — record
 an `instantiateList` answer. -/
 @[noinline] def instLSet (k : EIdx × Nat) (r : EIdx) : AM Unit := do
   let s ← get
   let mp := s.memos.instLC
   let s := { s with memos := { s.memos with instLC := ∅ } }
-  set { s with memos := { s.memos with instLC := mp.insert k r } }
+  set { s with memos := { s.memos with instLC := instLCacheIns mp k r } }
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:633-640 instantiateListC — drop
 the `instantiateList` memo (it depends on `vs`). -/
@@ -735,12 +754,14 @@ the level-substitution memo. -/
   let s ← get; pure s.memos.instLPC[k]?
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1246-1282 instLevelParamsXP — record a
-level-substitution answer. -/
+level-substitution answer.  The memo is a direct-mapped cache of `2^16` cells
+with the `instantiateList` cache's slots (`instLCacheIns`): its hit rate is
+about 1%, so a miss that costs one compare beats a growing hash table. -/
 @[noinline] def instLPSet (k : EIdx × Nat) (r : EIdx) : AM Unit := do
   let s ← get
   let mp := s.memos.instLPC
   let s := { s with memos := { s.memos with instLPC := ∅ } }
-  set { s with memos := { s.memos with instLPC := mp.insert k r } }
+  set { s with memos := { s.memos with instLPC := instLCacheIns mp k r } }
 
 /-- con-leche: ConLeche/Cached/ExprOpsC.lean:1284-1288 instLevelParams — drop
 the level-substitution memo (it depends on `ks` and `us`). -/
@@ -812,5 +833,28 @@ fvar-range memo. -/
 @[noinline] def fvarBClear : AM Unit := do
   let s ← get
   set { s with memos := { s.memos with fvarBC := ∅ } }
+
+/-- Probe the open-depth memo (`ienvOdGo`). -/
+@[inline] def odGet (k : EIdx) : AM (Option Nat) := do
+  let s ← get; pure s.memos.odC[k]?
+
+/-- con-leche: none — the open-depth memo is a direct-mapped cache of `2^16`
+cells, as the `instantiateList` memo is (`instLSlot`): a key lives only in its
+slot, the top 16 bits of a multiplicative mix of the handle word.  The answer
+only steers `inferEnvA`, so an evicted entry costs a re-walk and nothing else. -/
+def odSlot (k : EIdx) : UInt64 :=
+  (k.word.toUInt64 * 11400714819323198485) >>> 48
+
+/-- con-leche: none — insert into the direct-mapped open-depth cache: the key
+evicts whatever held its slot. -/
+def odCacheIns (mp : Std.HashMap EIdx Nat) (k : EIdx) (r : Nat) : Std.HashMap EIdx Nat :=
+  (mp.filter fun k' _ => odSlot k' != odSlot k).insert k r
+
+/-- Record an open depth (`ienvOdGo`). -/
+@[noinline] def odSet (k : EIdx) (r : Nat) : AM Unit := do
+  let s ← get
+  let mp := s.memos.odC
+  let s := { s with memos := { s.memos with odC := ∅ } }
+  set { s with memos := { s.memos with odC := odCacheIns mp k r } }
 
 end ConRon.Arena

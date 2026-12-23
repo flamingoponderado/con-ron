@@ -16,6 +16,28 @@ use crate::kernel::level as klevel;
 use crate::kernel::name as kname;
 use crate::ron::nat::{self, Nat};
 
+/// Event counters are compiled in only when the build sets `NM_BUILD_STATS` (the measured
+/// binary carries none).
+pub const STATS: bool = option_env!("NM_BUILD_STATS").is_some();
+#[macro_export]
+macro_rules! cnt {
+    ($s:expr, $f:ident) => {
+        if $crate::nm::STATS {
+            $s.c.$f = $s.c.$f.wrapping_add(1);
+        }
+    };
+    ($s:expr, $f:ident [ $i:expr ]) => {
+        if $crate::nm::STATS {
+            let i = $i;
+            $s.c.$f[i] = $s.c.$f[i].wrapping_add(1);
+        }
+    };
+}
+
+pub fn internal(s: &str) -> CheckError {
+    CheckError::Internal(s.chars().map(|c| c as u32).collect())
+}
+
 pub mod red;
 pub mod tc;
 pub mod hook;
@@ -23,10 +45,6 @@ pub mod syn;
 pub mod fe;
 
 pub type R<T> = Result<T, CheckError>;
-
-pub fn internal(s: &str) -> CheckError {
-    CheckError::Internal(s.chars().map(|c| c as u32).collect())
-}
 
 // ---------------------------------------------------------------- hashing
 #[inline(always)]
@@ -132,20 +150,25 @@ impl ITab {
     pub fn new(bits: u32) -> ITab {
         ITab { s: vec![0; 1usize << bits], bits, n: 0, init_bits: bits }
     }
-    #[inline]
+    #[inline(always)]
     pub fn reserve1(&mut self) {
-        if (self.n + 1) * 2 > self.s.len() {
-            let old = std::mem::replace(&mut self.s, vec![0; 2usize << self.bits]);
-            self.bits += 1;
-            let m = self.s.len() - 1;
-            for x in old {
-                if x != 0 {
-                    let mut i = ((x >> 32) as u32 >> (32 - self.bits)) as usize;
-                    while self.s[i] != 0 {
-                        i = (i + 1) & m;
-                    }
-                    self.s[i] = x;
+        if self.n.wrapping_add(1).wrapping_mul(2) > self.s.len() {
+            self.grow();
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let old = std::mem::replace(&mut self.s, vec![0; 2usize << self.bits]);
+        self.bits += 1;
+        let m = self.s.len() - 1;
+        for x in old {
+            if x != 0 {
+                let mut i = ((x >> 32) as u32 >> (32 - self.bits)) as usize;
+                while self.s[i] != 0 {
+                    i = (i + 1) & m;
                 }
+                self.s[i] = x;
             }
         }
     }
@@ -420,6 +443,9 @@ pub struct Cnt {
     pub new_tag: [u64; 16],
     pub found_tag: [u64; 16],
     pub frc_hit: u64,
+    pub fr_n: u64,
+    pub tel_steps: u64,
+    pub tel_mat: u64,
     pub delta_hit: u64,
     pub ev_hit: u64,
     pub ev_miss: u64,
@@ -527,6 +553,8 @@ pub struct Nm {
     pub inst_map: HashMap<(u32, u32), u32>,
     pub inst_tab: Tab64,
     pub sw_cc: bool,
+    pub sw_mbeta: bool,
+    pub sw_tel: bool,
     /// per constant: its value at the empty level list in the current region (0 = not made)
     pub cval: Vec<u32>,
     pub linst_memo: Tab64,
@@ -653,6 +681,8 @@ impl Nm {
             inst_map: HashMap::new(),
             inst_tab: Tab64::new(12),
             sw_cc: envb("NM_CC", true),
+            sw_mbeta: envb("NM_MBETA", true),
+            sw_tel: envb("NM_TEL", true),
             cval: Vec::new(),
             linst_memo: Tab64::new(12),
             lsinst_memo: Tab64::new(12),
@@ -742,7 +772,7 @@ impl Nm {
 
     pub fn flush(&mut self) {
         self.note_peaks();
-        self.c.flushes += 1;
+        cnt!(self, flushes);
         self.c.sum_vals += self.vals.len() as u64;
         self.c.sum_fw += self.fw.len() as u64;
         self.reset_region();
@@ -860,7 +890,7 @@ impl Nm {
         if let Some(&r) = self.lveq_memo.get(&k) {
             return r;
         }
-        self.c.lv_eq_slow += 1;
+        cnt!(self, lv_eq_slow);
         let ta = self.lv_tree_of(a);
         let tb = self.lv_tree_of(b);
         let r = klevel::is_equiv(&ta, &tb);
@@ -1097,7 +1127,14 @@ impl Nm {
         if rng <= 63 {
             mask &= (1u64 << rng) - 1;
         }
-        self.c.nodes += 1;
+        cnt!(self, nodes);
+        let c = if tag == N_APP {
+            // an application node carries the node at the head of its spine
+            let fnode = self.nd[a as usize];
+            if fnode.tag == N_APP { fnode.c } else { a }
+        } else {
+            c
+        };
         if self.fe_mode {
             if self.fe_ingest {
                 self.nps.push(0);
@@ -1556,29 +1593,46 @@ impl Nm {
         }
     }
     /// Value at de Bruijn index i (0 = absent).
-    #[inline]
+    #[inline(always)]
     pub fn fr_lookup(&self, f: u32, i: u32) -> u32 {
         let fu = f as usize;
+        debug_assert!(fu + FH <= self.fw.len());
         if i < 63 {
-            let m = self.fr_mask(f);
-            if (m >> i) & 1 == 0 {
-                return 0;
+            unsafe {
+                let p = self.fw.as_ptr().add(fu);
+                let m = (*p.add(2) as u64) | ((*p.add(3) as u64) << 32);
+                if (m >> i) & 1 == 0 {
+                    return 0;
+                }
+                let pos = (((m & LOW63) >> i) >> 1).count_ones();
+                *p.add(FH + pos as usize)
             }
-            let pos = (((m & LOW63) >> i) >> 1).count_ones();
-            self.fw[fu + FH + pos as usize]
         } else {
             self.far_lookup(self.fw[fu + 4], i - 63)
         }
     }
 
-    fn fr_intern(&mut self, inst: u32, m: u64, far: u32, buf: &[u32]) -> u32 {
-        let mut h = (m ^ ((inst as u64) << 32) ^ (far as u64)).wrapping_mul(0x9E3779B97F4A7C15);
-        for &v in buf {
-            h = (h.rotate_left(23) ^ v as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
-        }
+    #[inline(always)]
+    fn fr_h0(inst: u32, m: u64, far: u32) -> u64 {
+        (m ^ ((inst as u64) << 32) ^ (far as u64)).wrapping_mul(0x9E3779B97F4A7C15)
+    }
+    #[inline(always)]
+    fn fr_h1(h: u64, v: u32) -> u64 {
+        (h.rotate_left(23) ^ v as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
+    }
+    #[inline(always)]
+    fn fr_h2(mut h: u64) -> u32 {
         h ^= h >> 29;
         h = h.wrapping_mul(0x165667B19E3779F9);
-        let h32 = (h >> 32) as u32;
+        (h >> 32) as u32
+    }
+
+    fn fr_intern(&mut self, inst: u32, m: u64, far: u32, buf: &[u32]) -> u32 {
+        let mut h = Self::fr_h0(inst, m, far);
+        for &v in buf {
+            h = Self::fr_h1(h, v);
+        }
+        let h32 = Self::fr_h2(h);
         self.ft.reserve1();
         let mask = self.ft.s.len() - 1;
         let mut i = (h32 >> (32 - self.ft.bits)) as usize;
@@ -1600,7 +1654,7 @@ impl Nm {
                         }
                     }
                     if same {
-                        self.c.fr_found += 1;
+                        cnt!(self, fr_found);
                         return o as u32;
                     }
                 }
@@ -1620,7 +1674,7 @@ impl Nm {
         self.fw.extend_from_slice(buf);
         self.ft.s[i] = ((h32 as u64) << 32) | o as u64;
         self.ft.n += 1;
-        self.c.fr_new += 1;
+        cnt!(self, fr_new);
         o as u32
     }
 
@@ -1633,29 +1687,213 @@ impl Nm {
     /// 2 = one more innermost binding that the node does not use.
     #[inline]
     pub fn fr_make(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
-        self.c.fr_calls += 1;
+        cnt!(self, fr_calls);
         let sm = self.fr_mask(src);
         if push == 0 && (!self.sw_trim || (m == sm && (lp || self.fw[src as usize] == 0))) {
-            self.c.fr_same += 1;
+            cnt!(self, fr_same);
             return Ok(src);
         }
         if !self.sw_frc {
             return self.fr_make_slow(src, m, lp, push, pv);
         }
         let tagw = (push as u32) | ((lp as u32) << 2);
-        let h = ((src as u64) << 32 | pv as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ m.wrapping_mul(0xC2B2AE3D27D4EB4F) ^ tagw as u64;
-        let i = ((h ^ (h >> 29)).wrapping_mul(0x165667B19E3779F9) >> 48) as usize;
-        let e = self.frc[i];
+        let h = (((src as u64) << 32 | pv as u64) ^ ((tagw as u64) << 29)).wrapping_mul(0x9E3779B97F4A7C15) ^ m.wrapping_mul(0xC2B2AE3D27D4EB4F);
+        let i = (h >> 48) as usize;
+        let e = unsafe { *self.frc.get_unchecked(i) };
         if e.0 == src && e.1 == pv && e.2 == m && e.3 == tagw && e.4 != 0 {
-            self.c.frc_hit += 1;
+            cnt!(self, frc_hit);
             return Ok(e.4);
         }
         let r = self.fr_make_slow(src, m, lp, push, pv)?;
         self.frc[i] = (src, pv, m, tagw, r);
         Ok(r)
     }
+    /// Builds the candidate frame at the end of `fw` and interns it in place.
     #[inline(never)]
-    fn fr_make_slow(&mut self, src: u32, mut m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
+    fn fr_make_slow(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
+        if !self.sw_trim {
+            return self.fr_make_notrim(src, m, lp, push, pv);
+        }
+        let su = src as usize;
+        let sm = self.fr_mask(src);
+        let sinst = self.fw[su];
+        let sfar = self.fw[su + 4];
+        let inst = if lp { sinst } else { 0 };
+        let off = (push != 0) as u32;
+        let mut far = 0u32;
+        let mut ovf = 0u64;
+        if m & OVF != 0 {
+            far = sfar;
+            if off == 1 {
+                let v62 = if (sm >> 62) & 1 != 0 { self.fw[su + FH] } else { 0 };
+                if v62 != 0 || sfar != 0 {
+                    far = self.far_cons(v62, sfar);
+                }
+            }
+            if far != 0 {
+                ovf = OVF;
+            }
+        }
+        let want = m & LOW63;
+        let extra = off == 1 && want & 1 != 0;
+        if extra && push != 1 {
+            return Err(internal("nm: skipped binding is used"));
+        }
+        let sm63 = sm & LOW63;
+        // bits of the source frame that the node asks for (a binding absent in the source is
+        // one the node cannot use: masks over-approximate beyond index 62)
+        let take = (want >> off) & sm63;
+        let fm = ovf | (take << off) | (extra as u64);
+        let o = self.fw.len();
+        if o + FH + 64 >= u32::MAX as usize {
+            self.cap_abort("frame words");
+        }
+        self.fw.reserve(FH + 64);
+        let mut h = Self::fr_h0(inst, fm, far);
+        let mut k = 0usize;
+        unsafe {
+            let base = self.fw.as_mut_ptr();
+            let dst = base.add(o + FH);
+            let mut sp = base.add(su + FH) as *const u32;
+            let mut s = sm63;
+            let mut t = take;
+            while t != 0 {
+                let i = 63 - s.leading_zeros();
+                let bit = 1u64 << i;
+                s ^= bit;
+                if t & bit != 0 {
+                    let v = *sp;
+                    *dst.add(k) = v;
+                    h = Self::fr_h1(h, v);
+                    k += 1;
+                    t ^= bit;
+                }
+                sp = sp.add(1);
+            }
+            if extra {
+                *dst.add(k) = pv;
+                h = Self::fr_h1(h, pv);
+                k += 1;
+            }
+            Ok(self.fr_commit(o, k, inst, fm, far, h))
+        }
+    }
+    /// Interns the candidate frame whose `k` entries sit (uncommitted) at `fw[o + FH ..]`.
+    #[inline(always)]
+    unsafe fn fr_commit(&mut self, o: usize, k: usize, inst: u32, fm: u64, far: u32, h: u64) -> u32 {
+        unsafe {
+            let base = self.fw.as_mut_ptr();
+            let dst = base.add(o + FH);
+            let h32 = Self::fr_h2(h);
+            self.ft.reserve1();
+            let mask = self.ft.s.len() - 1;
+            let mut i = (h32 >> (32 - self.ft.bits)) as usize;
+            let tab = self.ft.s.as_ptr();
+            loop {
+                let sl = *tab.add(i);
+                if sl == 0 {
+                    break;
+                }
+                if (sl >> 32) as u32 == h32 {
+                    let q = base.add((sl as u32) as usize) as *const u32;
+                    if *q == inst && *q.add(5) == k as u32 && *q.add(4) == far && *q.add(2) == fm as u32 && *q.add(3) == (fm >> 32) as u32 {
+                        let mut same = true;
+                        for j in 0..k {
+                            if *q.add(FH + j) != *dst.add(j) {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if same {
+                            cnt!(self, fr_found);
+                            return sl as u32;
+                        }
+                    }
+                }
+                i = (i + 1) & mask;
+            }
+            let mut vd = if far == 0 { 0 } else { self.fc[far as usize + 4] };
+            for j in 0..k {
+                vd = vd.max(self.vals[*dst.add(j) as usize].vd);
+            }
+            let hd = base.add(o);
+            *hd = inst;
+            *hd.add(1) = vd;
+            *hd.add(2) = fm as u32;
+            *hd.add(3) = (fm >> 32) as u32;
+            *hd.add(4) = far;
+            *hd.add(5) = k as u32;
+            self.fw.set_len(o + FH + k);
+            self.ft.s[i] = ((h32 as u64) << 32) | o as u64;
+            self.ft.n += 1;
+            cnt!(self, fr_new);
+            o as u32
+        }
+    }
+    /// The frame for a node with mask `m` (no overflow bit) under `src` extended with the
+    /// bindings `pend` (outermost first; 0 = a binding known to be unused).
+    pub fn fr_make_n(&mut self, src: u32, m: u64, lp: bool, pend: &[u32]) -> R<u32> {
+        let k = pend.len();
+        if k == 0 {
+            return self.fr_make(src, m, lp, 0, 0);
+        }
+        if k == 1 || !self.sw_trim {
+            if !self.sw_trim {
+                return Err(internal("nm: fr_make_n without trimming"));
+            }
+            return if m & 1 == 0 { self.fr_make(src, m, lp, 2, 0) } else { self.fr_make(src, m, lp, 1, pend[0]) };
+        }
+        debug_assert!(m & OVF == 0);
+        cnt!(self, fr_calls);
+        cnt!(self, fr_n);
+        let su = src as usize;
+        let sm63 = self.fr_mask(src) & LOW63;
+        let inst = if lp { self.fw[su] } else { 0 };
+        let (take, low) = if k >= 63 { (0u64, m) } else { ((m >> k) & sm63, m & ((1u64 << k) - 1)) };
+        let fm = if k >= 63 { low } else { (take << k) | low };
+        let o = self.fw.len();
+        if o + FH + 64 >= u32::MAX as usize {
+            self.cap_abort("frame words");
+        }
+        self.fw.reserve(FH + 64);
+        let mut h = Self::fr_h0(inst, fm, 0);
+        let mut n = 0usize;
+        unsafe {
+            let base = self.fw.as_mut_ptr();
+            let dst = base.add(o + FH);
+            let mut sp = base.add(su + FH) as *const u32;
+            let mut s = sm63;
+            let mut t = take;
+            while t != 0 {
+                let i = 63 - s.leading_zeros();
+                let bit = 1u64 << i;
+                s ^= bit;
+                if t & bit != 0 {
+                    let v = *sp;
+                    *dst.add(n) = v;
+                    h = Self::fr_h1(h, v);
+                    n += 1;
+                    t ^= bit;
+                }
+                sp = sp.add(1);
+            }
+            let mut l = low;
+            while l != 0 {
+                let i = (63 - l.leading_zeros()) as usize;
+                l ^= 1u64 << i;
+                let v = pend[k - 1 - i];
+                if v == 0 {
+                    return Err(internal("nm: skipped binding is used"));
+                }
+                *dst.add(n) = v;
+                h = Self::fr_h1(h, v);
+                n += 1;
+            }
+            Ok(self.fr_commit(o, n, inst, fm, 0, h))
+        }
+    }
+    #[inline(never)]
+    fn fr_make_notrim(&mut self, src: u32, mut m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
         let sm = self.fr_mask(src);
         let su = src as usize;
         let sinst = self.fw[su];
@@ -1760,7 +1998,7 @@ impl Nm {
             return Ok(v);
         }
         let mut memo: HashMap<u32, u32> = HashMap::new();
-        self.c.substs += 1;
+        cnt!(self, substs);
         self.subst_go(v, x, a, l, &mut memo)
     }
     fn subst_go(&mut self, v: u32, x: u32, a: u32, l: u32, memo: &mut HashMap<u32, u32>) -> R<u32> {
@@ -1774,7 +2012,7 @@ impl Nm {
         if let Some(&r) = memo.get(&v) {
             return Ok(r);
         }
-        self.c.subst_nodes += 1;
+        cnt!(self, subst_nodes);
         let r = match y.tag {
             V_VAR => {
                 // a variable above `x` whose type mentions `x` would be renamed by this; no such
@@ -1832,29 +2070,35 @@ impl Nm {
     #[inline]
     pub fn intern(&mut self, tag: u8, a: u32, b: u32, k: u32) -> u32 {
         let mut h = (((a as u64) << 32) | b as u64).wrapping_mul(0x9E3779B97F4A7C15);
-        h = (h.rotate_left(27) ^ (tag as u64 | ((k as u64) << 8))).wrapping_mul(0xC2B2AE3D27D4EB4F);
-        h ^= h >> 29;
-        h = h.wrapping_mul(0x165667B19E3779F9);
+        h = (h ^ (h >> 32) ^ (tag as u64) ^ ((k as u64) << 8)).wrapping_mul(0xC2B2AE3D27D4EB4F);
         let h32 = (h >> 32) as u32;
         self.vt.reserve1();
         let mask = self.vt.s.len() - 1;
         let mut i = (h32 >> (32 - self.vt.bits)) as usize;
-        loop {
-            let s = unsafe { *self.vt.s.get_unchecked(i) };
-            if s == 0 {
-                break;
-            }
-            if (s >> 32) as u32 == h32 {
-                let id = s as u32;
-                let v = unsafe { self.vals.get_unchecked(id as usize) };
-                if v.tag == tag && v.a == a && v.b == b && (tag != V_PROJ || v.head == k) {
-                    self.c.vals_found += 1;
-                    self.c.found_tag[(tag & 15) as usize] += 1;
-                    return id;
+        unsafe {
+            let tab = self.vt.s.as_ptr();
+            let vals = self.vals.as_ptr();
+            loop {
+                let s = *tab.add(i);
+                if s == 0 {
+                    break;
                 }
+                if (s >> 32) as u32 == h32 {
+                    let id = s as u32;
+                    let v = &*vals.add(id as usize);
+                    if v.tag == tag && v.a == a && v.b == b && (tag != V_PROJ || v.head == k) {
+                        cnt!(self, vals_found);
+                        cnt!(self, found_tag[(tag & 15) as usize]);
+                        return id;
+                    }
+                }
+                i = (i + 1) & mask;
             }
-            i = (i + 1) & mask;
         }
+        self.intern_new(tag, a, b, k, i, h32)
+    }
+    #[inline(never)]
+    fn intern_new(&mut self, tag: u8, a: u32, b: u32, k: u32, i: usize, h32: u32) -> u32 {
         if self.vals.len() >= (1usize << 31) - 1 {
             self.cap_abort("values");
         }
@@ -1881,8 +2125,8 @@ impl Nm {
         self.vm.push(VMemo::default());
         self.vt.s[i] = ((h32 as u64) << 32) | id as u64;
         self.vt.n += 1;
-        self.c.vals_new += 1;
-        self.c.new_tag[(tag & 15) as usize] += 1;
+        cnt!(self, vals_new);
+        cnt!(self, new_tag[(tag & 15) as usize]);
         id
     }
     #[inline(always)]
@@ -1989,7 +2233,7 @@ impl Nm {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra != rb {
-            self.c.unions += 1;
+            cnt!(self, unions);
             // the later value (usually the more reduced one) becomes the root
             if ra < rb {
                 self.vm[ra as usize].uf = rb;
@@ -2045,16 +2289,12 @@ impl Nm {
                 Ok(self.intern(V_PROJ, nd.a, ve, nd.c))
             }
             _ => {
-                self.c.eval_calls += 1;
+                cnt!(self, eval_calls);
                 let f = self.fr_make(env, self.nmask[n as usize], nd.flags & NF_LP != 0, 0, 0)?;
                 if nd.tag == N_APP && self.sw_strict != 0 {
                     let mut ok = self.sw_strict == 2;
                     if !ok {
-                        let mut h = nd.a;
-                        while self.nd[h as usize].tag == N_APP {
-                            h = self.nd[h as usize].a;
-                        }
-                        let hn = self.nd[h as usize];
+                        let hn = self.nd[nd.c as usize];
                         ok = match hn.tag {
                             N_CONST | N_PROJ => true,
                             N_BVAR => {
@@ -2069,10 +2309,10 @@ impl Nm {
                         let key = ((f as u64) << 32) | n as u64;
                         let c = self.ev.get(key);
                         if c != 0 {
-                            self.c.ev_hit += 1;
+                            cnt!(self, ev_hit);
                             return Ok(c);
                         }
-                        self.c.ev_miss += 1;
+                        cnt!(self, ev_miss);
                         let v = self.force_app(n, f)?;
                         self.ev.put(key, v);
                         if self.org.len() <= v as usize {
@@ -2101,7 +2341,7 @@ impl Nm {
         let m = self.nmask[body as usize];
         let lp = self.lp(body);
         if m & 1 == 0 && self.sw_trim {
-            self.c.beta_skip += 1;
+            cnt!(self, beta_skip);
             self.fr_make(env, m, lp, 2, 0)
         } else {
             self.fr_make(env, m, lp, 1, v)
@@ -2117,7 +2357,7 @@ impl Nm {
         }
         let f = self.vals[vf as usize];
         if f.tag == V_LAM {
-            self.c.beta += 1;
+            cnt!(self, beta);
             let body = self.nd[f.a as usize].b;
             let f2 = self.open(body, f.b, va)?;
             self.eval(body, f2)
@@ -2125,18 +2365,92 @@ impl Nm {
             Ok(self.intern(V_APP, vf, va, 0))
         }
     }
-    /// `h` applied to the arguments of the spine `old` (no allocation).
+    #[inline]
+    pub fn open_is_skip(&self, body: u32) -> bool {
+        self.nmask[body as usize] & 1 == 0 && self.sw_trim
+    }
+    /// `eval` of `n` under `src` extended with `pend` (outermost first; 0 = unused binding).
+    /// Every compound node met has a mask without the overflow bit (callers check the root).
+    pub fn eval_n(&mut self, n: u32, src: u32, pend: &[u32]) -> R<u32> {
+        let k = pend.len() as u32;
+        if k == 0 {
+            return self.eval(n, src);
+        }
+        let nd = self.nd[n as usize];
+        match nd.tag {
+            N_BVAR => {
+                let v = if nd.a < k { pend[(k - 1 - nd.a) as usize] } else { self.fr_lookup(src, nd.a - k) };
+                if v == 0 {
+                    return Err(internal("nm: loose bound variable (eval_n)"));
+                }
+                Ok(v)
+            }
+            N_SORT | N_CONST | N_NAT | N_BIG | N_STR | N_BYTES => self.eval(n, src),
+            N_PROJ => {
+                let ve = self.eval_n(nd.b, src, pend)?;
+                Ok(self.intern(V_PROJ, nd.a, ve, nd.c))
+            }
+            _ => {
+                let f = self.fr_make_n(src, self.nmask[n as usize], nd.flags & NF_LP != 0, pend)?;
+                self.eval(n, f)
+            }
+        }
+    }
+    /// `h` applied to the arguments of the spine `old`.
     pub fn reapply_go(&mut self, h: u32, old: u32) -> R<u32> {
-        let o = self.vals[old as usize];
-        if o.tag != V_APP {
+        let n = self.nargs(old) as usize;
+        if n == 0 {
             return Ok(h);
         }
-        let f = self.reapply_go(h, o.a)?;
-        self.apply(f, o.b)
+        if n <= 16 {
+            let mut buf = [0u32; 16];
+            let mut x = old;
+            let mut i = n;
+            while i > 0 {
+                let y = &self.vals[x as usize];
+                i -= 1;
+                buf[i] = y.b;
+                x = y.a;
+            }
+            return self.apply_all(h, &buf[..n]);
+        }
+        let args = self.args_of(old);
+        self.apply_all(h, &args)
     }
+    /// Application of `f` to `args` in order: thunk heads are forced (whnf-core), beta fires
+    /// (several binders at once when the lambda nodes are nested), arguments stay as they are.
     pub fn apply_all(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
-        for &a in args {
-            f = self.apply(f, a)?;
+        let n = args.len();
+        let mut i = 0usize;
+        while i < n {
+            if self.tag(f) == V_THUNK {
+                f = self.whnf_core(f, true)?;
+            }
+            let fv = self.vals[f as usize];
+            if fv.tag == V_LAM {
+                let b1 = self.nd[fv.a as usize].b;
+                let mut b = b1;
+                let mut j = 1usize;
+                if self.sw_mbeta {
+                    while i + j < n && self.nd[b as usize].tag == N_LAM {
+                        b = self.nd[b as usize].b;
+                        j += 1;
+                    }
+                    if j > 1 && self.nmask[b as usize] & OVF != 0 {
+                        b = b1;
+                        j = 1;
+                    }
+                }
+                if STATS {
+                    self.c.beta += j as u64;
+                }
+                let fr = if j == 1 { self.open(b, fv.b, args[i])? } else { self.fr_make_n(fv.b, self.nmask[b as usize], self.lp(b), &args[i..i + j])? };
+                f = self.eval(b, fr)?;
+                i += j;
+            } else {
+                f = self.intern(V_APP, f, args[i], 0);
+                i += 1;
+            }
         }
         Ok(f)
     }

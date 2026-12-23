@@ -28,7 +28,7 @@ impl Nm {
             Err(CheckError::Internal(m)) => Err(CheckError::Internal(m)),
             Err(e) => {
                 if self.sw_spec && !self.probe_out && !self.poison {
-                    self.c.soft += 1;
+                    cnt!(self, soft);
                     Ok(None)
                 } else {
                     Err(e)
@@ -173,8 +173,8 @@ impl Nm {
                 Ok(self.intern(V_SORT, s, 0, 0))
             }
             N_CONST => {
-                let ls = self.lsinst(nd.b, self.fw[env as usize]);
-                self.const_type(nd.a, ls)
+                let v = self.eval(n, env)?;
+                self.infer_val(v)
             }
             N_NAT => self.nat_type(),
             N_BIG => self.big_type(nd.a),
@@ -185,10 +185,10 @@ impl Nm {
                 let key = ((f as u64) << 32) | n as u64;
                 let r = self.tyt.get(key);
                 if r != 0 && (r & 1 == 1 || !full) {
-                    self.c.ty_hit += 1;
+                    cnt!(self, ty_hit);
                     return Ok(r >> 1);
                 }
-                self.c.ty_miss += 1;
+                cnt!(self, ty_miss);
                 let t = match nd.tag {
                     N_APP => self.infer_app(n, f, full)?,
                     N_LAM => {
@@ -198,7 +198,7 @@ impl Nm {
                             let d = self.eval(nd.a, f)?;
                             let x = self.fresh(self.fr_vd(f), d);
                             let f2 = self.open(nd.b, f, x)?;
-                            self.c.binders += 1;
+                            cnt!(self, binders);
                             self.infer(nd.b, f2, true)?;
                         }
                         self.intern(V_LAMTY, n, f, 0)
@@ -209,7 +209,7 @@ impl Nm {
                         let d = self.eval(nd.a, f)?;
                         let x = self.fresh(self.fr_vd(f), d);
                         let f2 = self.open(nd.b, f, x)?;
-                        self.c.binders += 1;
+                        cnt!(self, binders);
                         let bt = self.infer(nd.b, f2, full)?;
                         let u2 = self.ensure_sort(bt)?;
                         let l = self.lv_mk(L_IMAX, u1, u2);
@@ -242,44 +242,120 @@ impl Nm {
         }
     }
 
-    fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
-        let nd = self.nd[n as usize];
-        if nd.tag != N_APP {
-            return self.infer(n, f, full);
-        }
-        let ft = self.infer_app(nd.a, f, full)?;
-        let a = nd.b;
-        let w = self.ensure_pi(ft)?;
-        if full {
-            let ta = self.infer(a, f, true)?;
-            let d = self.pi_dom(w)?;
-            if ta != d {
-                let saved = self.eager;
-                if self.is_eager_node(a) {
-                    self.eager = true;
-                }
-                let i0 = if self.conv_depth == 0 { super::hook::instr_now() } else { 0 };
-                self.conv_depth += 1;
-                let r = self.conv_ty(ta, d);
-                self.conv_depth -= 1;
-                if self.conv_depth == 0 {
-                    let dt = super::hook::instr_now() - i0;
-                    self.c.i_conv += dt;
-                    self.c.n_conv_top += 1;
+    /// The application rule's argument check: `ta` (type of the argument node `a`) against the domain `d`.
+    #[inline]
+    fn check_arg(&mut self, a: u32, ta: u32, d: u32) -> R<()> {
+        if ta != d {
+            let saved = self.eager;
+            if self.is_eager_node(a) {
+                self.eager = true;
+            }
+            let i0 = if self.conv_depth == 0 { super::hook::instr_now() } else { 0 };
+            self.conv_depth += 1;
+            let r = self.conv_ty(ta, d);
+            self.conv_depth -= 1;
+            if self.conv_depth == 0 {
+                let dt = super::hook::instr_now() - i0;
+                self.c.i_conv += dt;
+                cnt!(self, n_conv_top);
+                if STATS {
                     let bk = (64 - dt.leading_zeros()) as usize;
                     self.c.hist_n[bk.min(31)] += 1;
                     self.c.hist_i[bk.min(31)] += dt;
                 }
-                self.eager = saved;
-                if !r? {
-                    return Err(inv(&M_APP_MISMATCH));
-                }
             }
+            self.eager = saved;
+            if !r? {
+                return Err(inv(&M_APP_MISMATCH));
+            }
+        }
+        Ok(())
+    }
+    /// One application step at a type VALUE `ft` (weak-head normalised to a Pi-like value).
+    fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool) -> R<u32> {
+        let w = self.ensure_pi(ft)?;
+        if full {
+            let ta = self.infer(a, f, true)?;
+            let d = self.pi_dom(w)?;
+            self.check_arg(a, ta, d)?;
         }
         let wv = self.vals[w as usize];
         let body = self.nd[wv.a as usize].b;
         let va = if self.nmask[body as usize] & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
         self.pi_cod(w, va)
+    }
+    /// The type of the application spine `n` under `f`.  The function type is walked as a
+    /// telescope `(Pi node, frame, pending arguments)`: no Pi closure is made per argument.
+    fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
+        let mut buf = [0u32; 16];
+        let mut big: Vec<u32> = Vec::new();
+        let mut cnt = 0usize;
+        let mut h = n;
+        loop {
+            let x = self.nd[h as usize];
+            if x.tag != N_APP {
+                break;
+            }
+            if cnt < 16 {
+                buf[cnt] = x.b;
+            } else {
+                if cnt == 16 {
+                    big.extend_from_slice(&buf);
+                }
+                big.push(x.b);
+            }
+            cnt += 1;
+            h = x.a;
+        }
+        let mut t = self.infer(h, f, full)?;
+        let mut pbuf = [0u32; 16];
+        let mut pbig: Vec<u32> = Vec::new();
+        let mut pk = 0usize; // pending arguments
+        let mut tel = false;
+        let (mut pn, mut pf) = (0u32, 0u32);
+        for i in 0..cnt {
+            let a = if cnt <= 16 { buf[cnt - 1 - i] } else { big[cnt - 1 - i] };
+            if tel {
+                let x = self.nd[pn as usize];
+                if x.tag != N_PI || self.nmask[x.b as usize] & OVF != 0 || pk >= 16 {
+                    cnt!(self, tel_mat);
+                    t = self.eval_n(pn, pf, &pbuf[..pk])?;
+                    tel = false;
+                }
+            }
+            if !tel {
+                let mut w = 0u32;
+                if self.sw_tel && self.sw_trim {
+                    w = self.ensure_pi(t)?;
+                    let wv = self.vals[w as usize];
+                    if wv.tag == V_PI && self.nmask[wv.a as usize] & OVF == 0 && self.nmask[self.nd[wv.a as usize].b as usize] & OVF == 0 {
+                        tel = true;
+                        pn = wv.a;
+                        pf = wv.b;
+                        pk = 0;
+                    }
+                }
+                if !tel {
+                    t = self.infer_app_step(if w != 0 { w } else { t }, a, f, full)?;
+                    continue;
+                }
+            }
+            cnt!(self, tel_steps);
+            let x = self.nd[pn as usize];
+            if full {
+                let ta = self.infer(a, f, true)?;
+                let d = self.eval_n(x.a, pf, &pbuf[..pk])?;
+                self.check_arg(a, ta, d)?;
+            }
+            let va = if self.nmask[x.b as usize] & 1 == 0 { 0 } else { self.eval(a, f)? };
+            pbuf[pk] = va;
+            pk += 1;
+            pn = x.b;
+        }
+        if tel {
+            t = self.eval_n(pn, pf, &pbuf[..pk])?;
+        }
+        Ok(t)
     }
 
     /// The `.proj` clause: `tp` is the subject's type.
@@ -424,10 +500,10 @@ impl Nm {
     pub fn infer_val(&mut self, v: u32) -> R<u32> {
         let m = self.vm[v as usize].ty;
         if m != 0 {
-            self.c.tyv_hit += 1;
+            cnt!(self, tyv_hit);
             return Ok(m);
         }
-        self.c.tyv_miss += 1;
+        cnt!(self, tyv_miss);
         let x = self.vals[v as usize];
         let t = match x.tag {
             V_SORT => {
@@ -806,7 +882,7 @@ impl Nm {
             2 => return Ok(false),
             _ => {}
         }
-        self.c.is_proof_slow += 1;
+        cnt!(self, is_proof_slow);
         let i0 = if self.pi_depth == 0 { super::hook::instr_now() } else { 0 };
         self.pi_depth += 1;
         let t = self.infer_val(v);
@@ -852,21 +928,21 @@ impl Nm {
         if a == b {
             return Ok(true);
         }
-        self.c.conv_calls += 1;
+        cnt!(self, conv_calls);
         if self.sw_uf != 0 && self.find(a) == self.find(b) {
-            self.c.conv_uf += 1;
+            cnt!(self, conv_uf);
             return Ok(true);
         }
         let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
         let p = self.pos.get(key);
         if p == 2 || (p == 1 && fl & ST != 0) {
-            self.c.conv_pos += 1;
+            cnt!(self, conv_pos);
             return Ok(true);
         }
         if self.sw_neg && !self.eager {
             let n = self.neg.get(key);
             if n == 1 || (n == 2 && fl & ST == 0) {
-                self.c.conv_neg += 1;
+                cnt!(self, conv_neg);
                 return Ok(false);
             }
         }
@@ -890,25 +966,25 @@ impl Nm {
         }
         let r = r?;
         if r {
-            self.c.conv_true += 1;
+            cnt!(self, conv_true);
             if p != 2 {
                 self.pos.put(key, if fl & ST != 0 && p != 2 { 1 } else { 2 });
             }
             let closed = self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0;
             if fl & UP != 0 {
                 if closed {
-                    self.c.pos_up_closed += 1;
+                    cnt!(self, pos_up_closed);
                 } else {
-                    self.c.pos_up_open += 1;
+                    cnt!(self, pos_up_open);
                 }
             } else {
-                self.c.pos_noup += 1;
+                cnt!(self, pos_noup);
             }
             if self.sw_uf == 2 || (self.sw_uf == 1 && fl & UP != 0 && closed) {
                 self.union(a, b);
             }
         } else {
-            self.c.conv_false += 1;
+            cnt!(self, conv_false);
             if !self.eager {
                 self.neg.put(key, if fl & ST != 0 { 1 } else { 2 });
             }
@@ -968,7 +1044,7 @@ impl Nm {
         if pend.is_empty() {
             return Ok(true);
         }
-        self.c.same_try += 1;
+        cnt!(self, same_try);
         for (p, q) in pend {
             if !self.sw_sameh {
                 if !self.conv_t(p, q, 0)? {
@@ -982,17 +1058,17 @@ impl Nm {
             let cp = self.strict_class(p)?;
             let cq = self.strict_class(q)?;
             if cp == 1 && cq == 1 {
-                self.c.same_pp += 1;
+                cnt!(self, same_pp);
                 continue;
             }
             if cp == 2 && cq == 2 {
-                self.c.same_nn += 1;
+                cnt!(self, same_nn);
                 if !self.conv_t(p, q, 0)? {
                     return Ok(false);
                 }
                 continue;
             }
-            self.c.same_ty += 1;
+            cnt!(self, same_ty);
             let r = self.infer_val(p);
             let tp = match self.soft(r)? {
                 Some(t) => t,
@@ -1007,13 +1083,13 @@ impl Nm {
                 return Ok(false);
             }
         }
-        self.c.same_ok += 1;
+        cnt!(self, same_ok);
         Ok(true)
     }
 
     fn conv_main(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         if self.same_closure(a, b)? {
-            self.c.conv_quick += 1;
+            cnt!(self, conv_quick);
             return Ok(true);
         }
         // proof irrelevance, on the unreduced sides (types are never proofs)
@@ -1034,7 +1110,7 @@ impl Nm {
         let a1 = self.whnf_core(a, true)?;
         let b1 = self.whnf_core(b, true)?;
         if (a1 != a || b1 != b) && self.uf_eq(a1, b1) {
-            self.c.conv_quick += 1;
+            cnt!(self, conv_quick);
             return Ok(true);
         }
         self.lazy_delta(a1, b1, fl)
@@ -1120,7 +1196,7 @@ impl Nm {
         match r {
             Err(_) if self.probe_out => {
                 self.probe_out = false;
-                self.c.probe_out += 1;
+                cnt!(self, probe_out);
                 Ok(false)
             }
             r => r,
@@ -1170,7 +1246,7 @@ impl Nm {
 
     fn lazy_delta(&mut self, mut a: u32, mut b: u32, fl: u8) -> R<bool> {
         loop {
-            self.c.conv_lazy_steps += 1;
+            cnt!(self, conv_lazy_steps);
             let (ta, tb) = (self.tag(a), self.tag(b));
             if ta == V_SORT && tb == V_SORT {
                 let (x, y) = (self.vals[a as usize].a, self.vals[b as usize].a);
@@ -1286,10 +1362,10 @@ impl Nm {
                         if ca == cb && (reg || self.sw_abbrev != 0) && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
                             let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
                             if self.spf.get(key) == 0 {
-                                self.c.conv_spine += 1;
+                                cnt!(self, conv_spine);
                                 let (la, lb) = (self.vals[self.head_of(a) as usize].b, self.vals[self.head_of(b) as usize].b);
                                 if self.lvs_eq(la, lb) && (if reg { self.args_conv(a, b, fl, self.sw_rrev)? } else { self.args_conv_probe(a, b, fl)? }) {
-                                    self.c.conv_spine_ok += 1;
+                                    cnt!(self, conv_spine_ok);
                                     return Ok(true);
                                 }
                                 self.spf.put(key, 1);
@@ -1315,7 +1391,7 @@ impl Nm {
                 return Ok(true);
             }
         }
-        self.c.conv_stuck += 1;
+        cnt!(self, conv_stuck);
         let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
         if xa.tag == V_CONST && xb.tag == V_CONST && xa.a == xb.a && self.lvs_eq(xa.b, xb.b) {
             return Ok(true);
@@ -1369,18 +1445,18 @@ impl Nm {
         // structure eta
         let r = self.try_seta(a, b);
         if self.soft(r)? == Some(true) {
-            self.c.conv_seta += 1;
+            cnt!(self, conv_seta);
             return Ok(true);
         }
         let r = self.try_seta(b, a);
         if self.soft(r)? == Some(true) {
-            self.c.conv_seta += 1;
+            cnt!(self, conv_seta);
             return Ok(true);
         }
         if fl & TY == 0 {
             let r = self.try_unit(a, b);
             if self.soft(r)? == Some(true) {
-                self.c.conv_unit += 1;
+                cnt!(self, conv_unit);
                 return Ok(true);
             }
         }
@@ -1393,7 +1469,7 @@ impl Nm {
         if !self.conv_t(da, db, TYF)? {
             return Ok(false);
         }
-        self.c.binders += 1;
+        cnt!(self, binders);
         let x = self.fresh(self.vd(a).max(self.vd(b)), db);
         let ca = self.pi_cod(a, x)?;
         let cb = self.pi_cod(b, x)?;
@@ -1408,13 +1484,13 @@ impl Nm {
         if !self.conv_t(da, db, TYF)? {
             return Ok(false);
         }
-        self.c.binders += 1;
+        cnt!(self, binders);
         let x = self.fresh(xa.vd.max(xb.vd), db);
         let fa = self.open(na.b, xa.b, x)?;
         let fb = self.open(nb.b, xb.b, x)?;
         let mut bf = fl & (ST | UP);
         if self.sw_lamty != 0 && (fl & ST == 0 || self.sw_lamty == 2) {
-            self.c.lam_infer += 1;
+            cnt!(self, lam_infer);
             let ta = self.infer(na.b, fa, false)?;
             let tb = self.infer(nb.b, fb, false)?;
             if !self.conv_ty(ta, tb)? {
@@ -1422,7 +1498,7 @@ impl Nm {
             }
             bf = ST | UP;
         } else if fl & ST != 0 {
-            self.c.lam_typed += 1;
+            cnt!(self, lam_typed);
         }
         let ba = self.eval(na.b, fa)?;
         let bb = self.eval(nb.b, fb)?;
@@ -1437,7 +1513,7 @@ impl Nm {
         if !(ot == V_APP || ot == V_CONST || ot == V_VAR || ot == V_PROJ) {
             return Ok(false);
         }
-        self.c.conv_eta += 1;
+        cnt!(self, conv_eta);
         let d = self.eval(nl.a, xl.b)?;
         let x = self.fresh(xl.vd.max(self.vd(o)), d);
         let f2 = self.open(nl.b, xl.b, x)?;
@@ -1449,7 +1525,7 @@ impl Nm {
                 return Ok(false);
             }
             if self.sw_lamty != 0 {
-                self.c.eta_infer += 1;
+                cnt!(self, eta_infer);
                 let dw = self.pi_dom(w)?;
                 if !self.conv_ty(d, dw)? {
                     return Ok(false);
@@ -1462,7 +1538,7 @@ impl Nm {
                 bf = ST | UP;
             }
         } else {
-            self.c.eta_typed += 1;
+            cnt!(self, eta_typed);
         }
         let body = self.eval(nl.b, f2)?;
         let ox = self.intern(V_APP, o, x, 0);

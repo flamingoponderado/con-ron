@@ -570,7 +570,8 @@ impl Fe {
         let mask = m.nmask[f as usize] | m.nmask[a as usize];
         let ps = self.pun(m.nps[f as usize], m.nps[a as usize]);
         let fl = ((nf.flags | na.flags) & NF_LP) | (nf.flags & na.flags & NF_OK);
-        self.push(N_APP, f, a, 0, fl, (nf.rng as u32).max(na.rng as u32), mask, ps);
+        let hd = if nf.tag == N_APP { nf.c } else { f };
+        self.push(N_APP, f, a, hd, fl, (nf.rng as u32).max(na.rng as u32), mask, ps);
     }
     #[inline(always)]
     fn add_bind(&mut self, tag: u8, t: u32, b: u32) {

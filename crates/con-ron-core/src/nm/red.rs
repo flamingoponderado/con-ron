@@ -19,10 +19,10 @@ impl Nm {
         if !Self::is_red_tag(self.tag(v0)) {
             return Ok(v0);
         }
-        self.c.wcc_calls += 1;
+        cnt!(self, wcc_calls);
         let m = self.vm[v0 as usize].wcc;
         let mut cur = if m != 0 {
-            self.c.wcc_hit += 1;
+            cnt!(self, wcc_hit);
             m
         } else {
             self.whnf_core_run(v0)?
@@ -40,7 +40,7 @@ impl Nm {
             match self.reduce_proj_core(hv.a, hv.head, c)? {
                 None => return Ok(cur),
                 Some(x) => {
-                    self.c.proj += 1;
+                    cnt!(self, proj);
                     let r = self.reapply(x, cur)?;
                     cur = self.whnf_core(r, true)?;
                 }
@@ -84,12 +84,12 @@ impl Nm {
         let v = self.vals[cur as usize];
         match v.tag {
             V_THUNK => {
-                self.c.force += 1;
+                cnt!(self, force);
                 let nd = self.nd[v.a as usize];
                 if nd.tag == N_APP {
                     Ok(Some(self.force_app(v.a, v.b)?))
                 } else {
-                    self.c.zeta += 1;
+                    cnt!(self, zeta);
                     let vv = self.eval(nd.b, v.b)?;
                     let f2 = self.open(nd.c, v.b, vv)?;
                     Ok(Some(self.eval(nd.c, f2)?))
@@ -120,7 +120,7 @@ impl Nm {
                 let c = self.whnf_core(v.b, true)?;
                 match self.reduce_proj_core(v.a, v.head, c)? {
                     Some(x) => {
-                        self.c.proj += 1;
+                        cnt!(self, proj);
                         Ok(Some(x))
                     }
                     None => Ok(None),
@@ -140,9 +140,41 @@ impl Nm {
         if nd.tag != N_APP {
             return self.eval(n, fr);
         }
-        let f = self.force_app(nd.a, fr)?;
-        let va = self.eval(nd.b, fr)?;
-        self.apply(f, va)
+        // the argument nodes of the spine, outermost application last
+        let mut buf = [0u32; 16];
+        let mut big: Vec<u32> = Vec::new();
+        let mut cnt = 0usize;
+        let mut h = n;
+        loop {
+            let x = self.nd[h as usize];
+            if x.tag != N_APP {
+                break;
+            }
+            if cnt < 16 {
+                buf[cnt] = x.b;
+            } else {
+                if cnt == 16 {
+                    big.extend_from_slice(&buf);
+                }
+                big.push(x.b);
+            }
+            cnt += 1;
+            h = x.a;
+        }
+        let f = self.eval(h, fr)?;
+        if cnt <= 16 {
+            let mut vs = [0u32; 16];
+            for i in 0..cnt {
+                vs[i] = self.eval(buf[cnt - 1 - i], fr)?;
+            }
+            self.apply_all(f, &vs[..cnt])
+        } else {
+            let mut vs: Vec<u32> = Vec::with_capacity(cnt);
+            for i in 0..cnt {
+                vs.push(self.eval(big[cnt - 1 - i], fr)?);
+            }
+            self.apply_all(f, &vs)
+        }
     }
 
     /// Full weak-head normal form (whnf-core, Nat literal acceleration, delta).
@@ -150,10 +182,10 @@ impl Nm {
         if Self::is_whnf_tag(self.tag(v0)) {
             return Ok(v0);
         }
-        self.c.whnf_calls += 1;
+        cnt!(self, whnf_calls);
         let m = self.vm[v0 as usize].w;
         if m != 0 {
-            self.c.whnf_hit += 1;
+            cnt!(self, whnf_hit);
             return Ok(m);
         }
         let mut cur = v0;
@@ -246,13 +278,13 @@ impl Nm {
         if self.sw_red {
             if let Some(&r) = self.red.get(v as usize) {
                 if r != 0 {
-                    self.c.delta_hit += 1;
+                    cnt!(self, delta_hit);
                     return Ok(Some(r));
                 }
             }
         }
         self.burn()?;
-        self.c.delta += 1;
+        cnt!(self, delta);
         if unsafe { super::hook::WATCH } {
             let e = self.whist.entry((0, hv.a)).or_insert(0);
             *e += 1;
@@ -387,7 +419,7 @@ impl Nm {
         match r {
             Err(_) if self.probe_out => {
                 self.probe_out = false;
-                self.c.probe_out += 1;
+                cnt!(self, probe_out);
                 Ok(None)
             }
             r => r,
@@ -412,12 +444,12 @@ impl Nm {
                 }
                 let w = self.whnf(v.b)?;
                 if let Some(n) = self.raw_small(w) {
-                    self.c.natop += 1;
+                    cnt!(self, natop);
                     return Ok(Some(self.mk_small(n + 1)));
                 }
                 return Ok(match self.raw_nat(w) {
                     Some(n) => {
-                        self.c.natop += 1;
+                        cnt!(self, natop);
                         Some(self.mk_nat(nat::add(&n, &nat::one())))
                     }
                     None => None,
@@ -473,7 +505,7 @@ impl Nm {
         if self.raw_nat_is_none(wb) {
             return Ok(None);
         }
-        self.c.natop += 1;
+        cnt!(self, natop);
         if let (Some(x), Some(y)) = (self.raw_small(wa), self.raw_small(wb)) {
             let r = match op {
                 0 => Some(x + y),
@@ -503,8 +535,8 @@ impl Nm {
         let r = self.nat_op(op, &n1, &n2);
         let di = super::hook::instr_now() - i0;
         self.c.i_natbig += di;
-        self.c.n_natbig += 1;
-        self.c.n_natopk[op & 15] += 1;
+        cnt!(self, n_natbig);
+        cnt!(self, n_natopk[op & 15]);
         self.c.i_natopk[op & 15] += di;
         let ml = n1.limbs.len().max(n2.limbs.len()) as u64;
         if ml > self.c.l_natopk[op & 15] {
@@ -750,7 +782,7 @@ impl Nm {
             if !self.is_proof(major)? {
                 return Ok(major);
             }
-            self.c.iota_k += 1;
+            cnt!(self, iota_k);
             return Ok(fab);
         }
         // structure eta rescue
@@ -782,7 +814,7 @@ impl Nm {
             let pj = self.intern(V_PROJ, t, major, j);
             fab = self.intern(V_APP, fab, pj, 0);
         }
-        self.c.iota_eta += 1;
+        cnt!(self, iota_eta);
         Ok(fab)
     }
 
@@ -953,7 +985,7 @@ impl Nm {
                 _ => self.lsinst(rl.lvls, inst),
             };
             if self.iota_case3(isk, induct, cmp_lvls)? {
-                self.c.iota_cert += 1;
+                cnt!(self, iota_cert);
                 if !self.lvs_eq(mhv.b, cmp_lvls) {
                     return Ok(None);
                 }
@@ -1015,7 +1047,7 @@ impl Nm {
             }
         }
         // the reduct: the rule body under (leading rP arguments ++ fields)
-        self.c.iota += 1;
+        cnt!(self, iota);
         let mut vs: Vec<u32> = Vec::with_capacity(rp as usize + rl.nfields as usize);
         vs.extend_from_slice(&args[0..rp as usize]);
         vs.extend_from_slice(&margs[cnp as usize..]);

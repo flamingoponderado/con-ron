@@ -38,12 +38,12 @@ impl Nm {
 
     pub fn syn_eq(&mut self, a: u32, b: u32) -> bool {
         self.syn_budget = self.syn_limit;
-        self.c.syn_try += 1;
+        cnt!(self, syn_try);
         let r = self.syn_go(S::V(a), S::V(b));
         if r {
-            self.c.syn_ok += 1;
+            cnt!(self, syn_ok);
         } else if self.syn_budget == 0 {
-            self.c.syn_giveup += 1;
+            cnt!(self, syn_giveup);
         }
         r
     }

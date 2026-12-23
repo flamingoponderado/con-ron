@@ -4733,6 +4733,9 @@ pub fn value_guards_tail(
     cv: &IConstantVal,
     value: &EIdx,
 ) -> Result<(), CheckError> {
+    if crate::nm::hook::skip_old(st, cv) {
+        return Ok(());
+    }
     match all_level_params_defined(pers, st, &cv.level_params, value) {
         Err(e) => Err(e),
         Ok(d) => {

@@ -116,6 +116,47 @@ fn handled(st: &mut AState, cv: &IConstantVal) -> bool {
     !matches!(crate::arena::core::nat_op_name(st, &cv.name), Ok(true) | Err(_))
 }
 
+/// vals, frames, beta, delta, conv calls, node inferences, top-level argument conversions
+pub fn ev_snap() -> [u64; 7] {
+    let c = &nm().c;
+    [c.vals_new, c.fr_new, c.beta, c.delta, c.conv_calls, c.ty_miss, c.n_conv_top]
+}
+
+pub static mut WATCH: bool = false;
+pub fn watch_on() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var_os("NM_WATCH").is_some())
+}
+pub fn watch_begin(name: &str) {
+    if std::env::var("NM_WATCH").map(|w| w == name).unwrap_or(false) {
+        unsafe { WATCH = true };
+        nm().whist.clear();
+        nm().sw_trace = std::env::var("NM_WTRACE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    }
+}
+pub fn watch_end() {
+    unsafe {
+        if !WATCH {
+            return;
+        }
+        WATCH = false;
+    }
+    let m = nm();
+    m.sw_trace = 0;
+    let mut h: Vec<((u8, u32), u64)> = m.whist.iter().map(|(k, v)| (*k, *v)).collect();
+    h.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, n) in h.iter().take(40) {
+        eprintln!("NW {} {} {}", if k.0 == 0 { "unfold" } else { "iota" }, n, m.cname(k.1));
+    }
+}
+
+/// MEASUREMENT ONLY (`NM_SKIPOLD=1`): skip the old code's whole-term walks
+/// (level parameters declared, constants resolve) for records the module handles.
+pub fn skip_old(st: &mut AState, cv: &IConstantVal) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NM_SKIPOLD").map(|v| v == "1").unwrap_or(false)) && handled(st, cv)
+}
+
 /// The declared type is a type (replaces infer + ensure-sort in `check_constant_val`).
 pub fn check_type(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantVal) -> Option<R<()>> {
     if !handled(st, cv) {
@@ -262,6 +303,14 @@ pub fn report() {
             eprintln!("NMH 2^{} n={} instr={}", k, c.hist_n[k], c.hist_i[k]);
         }
     }
+    e("delta_hit", c.delta_hit);
+    e("frc_hit", c.frc_hit);
+    let tn = ["-", "sort", "nat", "big", "str", "bytes", "const", "var", "lam", "pi", "lamty", "app", "proj", "thunk", "-", "-"];
+    for k in 1..14 {
+        eprintln!("NM new_{:<14} {}", tn[k], c.new_tag[k]);
+    }
+    e("ev_hit", c.ev_hit);
+    e("ev_miss", c.ev_miss);
     e("substs", c.substs);
     e("subst_nodes", c.subst_nodes);
     e("same_try", c.same_try);

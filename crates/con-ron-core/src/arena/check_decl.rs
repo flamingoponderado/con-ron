@@ -132,6 +132,15 @@ pub fn check_decl_kind(
         IDeclaration::IndDecl(_, _) => 5,
         IDeclaration::QuotDecl(_, _) => 6,
     };
+    if crate::nm::hook::watch_on() {
+        if let IDeclaration::DefnDecl(cv, _, _) | IDeclaration::ThmDecl(cv, _) = d {
+            if let Ok(x) = crate::arena::monad::read_name(pers, st, &cv.name) {
+                let sname: String = crate::kernel::name::render(&x).iter().filter_map(|&c| char::from_u32(c)).collect();
+                crate::nm::hook::watch_begin(&sname);
+            }
+        }
+    }
+    let ev0 = crate::nm::hook::ev_snap();
     let t0 = crate::nm::hook::kind_begin();
     let r = match d {
         IDeclaration::DefnDecl(cv, value, hint) => {
@@ -144,6 +153,7 @@ pub fn check_decl_kind(
         IDeclaration::QuotDecl(k, cv) => check_quot_record(pers, st, fe, k, cv),
     };
     let dt = crate::nm::hook::kind_end(k, t0);
+    crate::nm::hook::watch_end();
     if dt > crate::nm::hook::big_threshold() {
         let nm: Option<&NIdx> = match d {
             IDeclaration::DefnDecl(cv, _, _) | IDeclaration::ThmDecl(cv, _) | IDeclaration::OpaqueDecl(cv, _) | IDeclaration::AxiomDecl(cv) => Some(&cv.name),
@@ -152,7 +162,11 @@ pub fn check_decl_kind(
         if let Some(n) = nm {
             if let Ok(x) = crate::arena::monad::read_name(pers, st, n) {
                 let sname: String = crate::kernel::name::render(&x).iter().filter_map(|&c| char::from_u32(c)).collect();
-                eprintln!("NMB {} {} {}", k, dt, sname);
+                let ev1 = crate::nm::hook::ev_snap();
+                eprintln!(
+                    "NMB {} {} {} {} {} {} {} {} {} {}",
+                    k, dt, ev1[0] - ev0[0], ev1[1] - ev0[1], ev1[2] - ev0[2], ev1[3] - ev0[3], ev1[4] - ev0[4], ev1[5] - ev0[5], ev1[6] - ev0[6], sname
+                );
             }
         }
     }

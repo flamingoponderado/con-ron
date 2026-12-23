@@ -409,6 +409,11 @@ pub struct Cnt {
     pub sum_vals: u64,
     pub sum_fw: u64,
     pub xchk: u64,
+    pub new_tag: [u64; 16],
+    pub frc_hit: u64,
+    pub delta_hit: u64,
+    pub ev_hit: u64,
+    pub ev_miss: u64,
     pub hist_n: [u64; 32],
     pub hist_i: [u64; 32],
     pub syn_try: u64,
@@ -444,6 +449,13 @@ pub struct Nm {
     pub sw_pifast: bool,
     pub sw_uf: u8,
     pub sw_pi1: bool,
+    pub sw_strict: u8,
+    pub org: Vec<u64>,
+    pub red: Vec<u32>,
+    pub whist: HashMap<(u8, u32), u64>,
+    pub frc: Vec<(u32, u32, u64, u32, u32)>,
+    pub sw_frc: bool,
+    pub sw_red: bool,
     pub sw_kty: bool,
     pub pos: Tab64,
     pub syn_budget: u32,
@@ -541,7 +553,14 @@ impl Nm {
             sw_iota: envb("NM_IOTA", true),
             sw_pifast: envb("NM_PIFAST", true),
             sw_uf: std::env::var("NM_UF").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
-            sw_pi1: envb("NM_PI1", false),
+            sw_pi1: envb("NM_PI1", true),
+            org: Vec::new(),
+            red: Vec::new(),
+            whist: HashMap::new(),
+            frc: vec![(0, 0, 0, 0, 0); 1 << 16],
+            sw_frc: envb("NM_FRC", true),
+            sw_red: envb("NM_RED", true),
+            sw_strict: std::env::var("NM_STRICT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
             sw_kty: envb("NM_KTY", true),
             pos: Tab64::new(12),
             syn_budget: 0,
@@ -625,6 +644,11 @@ impl Nm {
         self.fw.resize(8, 0);
         self.ft.clear();
         self.ev.clear();
+        self.org.clear();
+        self.red.clear();
+        for e in self.frc.iter_mut() {
+            e.4 = 0;
+        }
         self.tyt.clear();
         self.neg.clear();
         self.pos.clear();
@@ -1473,7 +1497,20 @@ impl Nm {
             self.c.fr_same += 1;
             return Ok(src);
         }
-        self.fr_make_slow(src, m, lp, push, pv)
+        if !self.sw_frc {
+            return self.fr_make_slow(src, m, lp, push, pv);
+        }
+        let tagw = (push as u32) | ((lp as u32) << 2);
+        let h = ((src as u64) << 32 | pv as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ m.wrapping_mul(0xC2B2AE3D27D4EB4F) ^ tagw as u64;
+        let i = ((h ^ (h >> 29)).wrapping_mul(0x165667B19E3779F9) >> 48) as usize;
+        let e = self.frc[i];
+        if e.0 == src && e.1 == pv && e.2 == m && e.3 == tagw && e.4 != 0 {
+            self.c.frc_hit += 1;
+            return Ok(e.4);
+        }
+        let r = self.fr_make_slow(src, m, lp, push, pv)?;
+        self.frc[i] = (src, pv, m, tagw, r);
+        Ok(r)
     }
     #[inline(never)]
     fn fr_make_slow(&mut self, src: u32, mut m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
@@ -1699,6 +1736,7 @@ impl Nm {
         self.vt.s[i] = ((h32 as u64) << 32) | id as u64;
         self.vt.n += 1;
         self.c.vals_new += 1;
+        self.c.new_tag[(tag & 15) as usize] += 1;
         id
     }
     #[inline(always)]
@@ -1847,6 +1885,44 @@ impl Nm {
             _ => {
                 self.c.eval_calls += 1;
                 let f = self.fr_make(env, self.nmask[n as usize], nd.flags & NF_LP != 0, 0, 0)?;
+                if nd.tag == N_APP && self.sw_strict != 0 {
+                    let mut ok = self.sw_strict == 2;
+                    if !ok {
+                        let mut h = nd.a;
+                        while self.nd[h as usize].tag == N_APP {
+                            h = self.nd[h as usize].a;
+                        }
+                        let hn = self.nd[h as usize];
+                        ok = match hn.tag {
+                            N_CONST | N_PROJ => true,
+                            N_BVAR => {
+                                let hv = self.fr_lookup(f, hn.a);
+                                let t = self.vals[hv as usize].tag;
+                                hv != 0 && t != V_LAM && t != V_THUNK
+                            }
+                            _ => false,
+                        };
+                    }
+                    if ok {
+                        let key = ((f as u64) << 32) | n as u64;
+                        let c = self.ev.get(key);
+                        if c != 0 {
+                            self.c.ev_hit += 1;
+                            return Ok(c);
+                        }
+                        self.c.ev_miss += 1;
+                        let v = self.force_app(n, f)?;
+                        self.ev.put(key, v);
+                        if self.org.len() <= v as usize {
+                            let l = self.vals.len();
+                            self.org.resize(l, 0);
+                        }
+                        if self.org[v as usize] == 0 {
+                            self.org[v as usize] = key;
+                        }
+                        return Ok(v);
+                    }
+                }
                 let t = match nd.tag {
                     N_LAM => V_LAM,
                     N_PI => V_PI,

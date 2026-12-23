@@ -862,13 +862,27 @@ impl Nm {
     fn same_closure(&mut self, a: u32, b: u32) -> R<bool> {
         let x = self.vals[a as usize];
         let y = self.vals[b as usize];
-        if x.tag != y.tag || x.a != y.a {
+        if x.tag != y.tag {
             return Ok(false);
         }
-        if !(x.tag == V_THUNK || x.tag == V_LAM || x.tag == V_PI || x.tag == V_LAMTY) {
+        let (fa, fb);
+        if x.tag == V_THUNK || x.tag == V_LAM || x.tag == V_PI || x.tag == V_LAMTY {
+            if x.a != y.a {
+                return Ok(false);
+            }
+            fa = x.b as usize;
+            fb = y.b as usize;
+        } else if x.tag == V_APP && self.sw_strict != 0 {
+            let oa = self.org.get(a as usize).copied().unwrap_or(0);
+            let ob = self.org.get(b as usize).copied().unwrap_or(0);
+            if oa == 0 || ob == 0 || oa as u32 != ob as u32 {
+                return Ok(false);
+            }
+            fa = (oa >> 32) as usize;
+            fb = (ob >> 32) as usize;
+        } else {
             return Ok(false);
         }
-        let (fa, fb) = (x.b as usize, y.b as usize);
         if self.fw[fa] != self.fw[fb]
             || self.fw[fa + 2] != self.fw[fb + 2]
             || self.fw[fa + 3] != self.fw[fb + 3]

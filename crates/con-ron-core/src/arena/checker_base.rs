@@ -877,6 +877,9 @@ pub fn check_constant_val_tail(
     fe: &IFEnv,
     cv: &IConstantVal,
 ) -> Result<(), CheckError> {
+    if crate::nm::hook::skip_old(st, cv) {
+        return Ok(());
+    }
     match all_level_params_defined(pers, st, &cv.level_params, &cv.ty) {
         Err(e) => Err(e),
         Ok(d) => {

@@ -135,7 +135,7 @@ impl Nm {
     pub fn reapply(&mut self, h: u32, old: u32) -> R<u32> {
         self.reapply_go(h, old)
     }
-    fn force_app(&mut self, n: u32, fr: u32) -> R<u32> {
+    pub fn force_app(&mut self, n: u32, fr: u32) -> R<u32> {
         let nd = self.nd[n as usize];
         if nd.tag != N_APP {
             return self.eval(n, fr);
@@ -243,7 +243,18 @@ impl Nm {
         if nlps != self.ll_len(hv.b) {
             return Ok(None);
         }
+        if self.sw_red {
+            if let Some(&r) = self.red.get(v as usize) {
+                if r != 0 {
+                    self.c.delta_hit += 1;
+                    return Ok(Some(r));
+                }
+            }
+        }
         self.c.delta += 1;
+        if unsafe { super::hook::WATCH } {
+            *self.whist.entry((0, hv.a)).or_insert(0) += 1;
+        }
         let mut body = hv.unf;
         if body == 0 {
             let inst = self.inst_mk(lps, hv.b);
@@ -251,7 +262,15 @@ impl Nm {
             body = self.eval(val, fr)?;
             self.vals[h as usize].unf = body;
         }
-        Ok(Some(self.reapply(body, v)?))
+        let r = self.reapply(body, v)?;
+        if self.sw_red {
+            if self.red.len() <= v as usize {
+                let l = self.vals.len();
+                self.red.resize(l, 0);
+            }
+            self.red[v as usize] = r;
+        }
+        Ok(Some(r))
     }
 
     // ------------------------------------------------------------ Nat
@@ -822,6 +841,9 @@ impl Nm {
         let h = self.head_of(v);
         let hv = self.vals[h as usize];
         let rec = hv.a;
+        if unsafe { super::hook::WATCH } {
+            *self.whist.entry((1, rec)).or_insert(0) += 1;
+        }
         let (mi, rp, isk, nlps, lps, ar) = {
             let ci = &self.cinfo[rec as usize];
             (ci.mi, ci.rp, ci.isk, ci.nlps, ci.lps, ci.pi_arity)

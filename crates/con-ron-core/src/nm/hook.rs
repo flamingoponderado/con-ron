@@ -251,6 +251,17 @@ pub fn report() {
     e("fr_words", c.fr_words);
     e("fr_probe", c.fr_probe);
     e("v_probe", c.v_probe);
+    e("i_conv_top", c.i_conv);
+    e("n_conv_top", c.n_conv_top);
+    e("i_isproof", c.i_isproof);
+    e("syn_try", c.syn_try);
+    e("syn_ok", c.syn_ok);
+    e("syn_giveup", c.syn_giveup);
+    for k in 0..32 {
+        if c.hist_n[k] != 0 {
+            eprintln!("NMH 2^{} n={} instr={}", k, c.hist_n[k], c.hist_i[k]);
+        }
+    }
     e("substs", c.substs);
     e("subst_nodes", c.subst_nodes);
     e("same_try", c.same_try);

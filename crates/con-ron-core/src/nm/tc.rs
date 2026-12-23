@@ -241,7 +241,18 @@ impl Nm {
                 if self.is_eager_node(a) {
                     self.eager = true;
                 }
+                let i0 = if self.conv_depth == 0 { super::hook::instr_now() } else { 0 };
+                self.conv_depth += 1;
                 let r = self.conv_ty(ta, d);
+                self.conv_depth -= 1;
+                if self.conv_depth == 0 {
+                    let dt = super::hook::instr_now() - i0;
+                    self.c.i_conv += dt;
+                    self.c.n_conv_top += 1;
+                    let bk = (64 - dt.leading_zeros()) as usize;
+                    self.c.hist_n[bk.min(31)] += 1;
+                    self.c.hist_i[bk.min(31)] += dt;
+                }
                 self.eager = saved;
                 if !r? {
                     return Err(inv(&M_APP_MISMATCH));
@@ -738,7 +749,14 @@ impl Nm {
             _ => {}
         }
         self.c.is_proof_slow += 1;
-        let t = self.infer_val(v)?;
+        let i0 = if self.pi_depth == 0 { super::hook::instr_now() } else { 0 };
+        self.pi_depth += 1;
+        let t = self.infer_val(v);
+        self.pi_depth -= 1;
+        if self.pi_depth == 0 {
+            self.c.i_isproof += super::hook::instr_now() - i0;
+        }
+        let t = t?;
         let r = self.is_prop_type(t)?;
         self.vals[v as usize].flags |= if r { 1 } else { 2 };
         Ok(r)
@@ -793,6 +811,15 @@ impl Nm {
                 self.c.conv_neg += 1;
                 return Ok(false);
             }
+        }
+        if self.syn_limit != 0 && self.syn_eq(a, b) {
+            if p != 2 {
+                self.pos.put(key, 2);
+            }
+            if self.sw_uf != 0 {
+                self.union(a, b);
+            }
+            return Ok(true);
         }
         if self.sw_trace > 0 {
             eprintln!("NMT{:w$}conv fl={} {}  =?=  {}", "", fl, self.show(a, self.sw_trace), self.show(b, self.sw_trace), w = self.tdepth);

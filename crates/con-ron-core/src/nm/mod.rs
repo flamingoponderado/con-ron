@@ -19,6 +19,7 @@ use crate::ron::nat::{self, Nat};
 pub mod red;
 pub mod tc;
 pub mod hook;
+pub mod syn;
 
 pub type R<T> = Result<T, CheckError>;
 
@@ -408,6 +409,14 @@ pub struct Cnt {
     pub sum_vals: u64,
     pub sum_fw: u64,
     pub xchk: u64,
+    pub hist_n: [u64; 32],
+    pub hist_i: [u64; 32],
+    pub syn_try: u64,
+    pub syn_ok: u64,
+    pub syn_giveup: u64,
+    pub i_conv: u64,
+    pub n_conv_top: u64,
+    pub i_isproof: u64,
     pub fr_words: u64,
     pub fr_probe: u64,
     pub v_probe: u64,
@@ -437,6 +446,10 @@ pub struct Nm {
     pub sw_pi1: bool,
     pub sw_kty: bool,
     pub pos: Tab64,
+    pub syn_budget: u32,
+    pub syn_limit: u32,
+    pub conv_depth: u32,
+    pub pi_depth: u32,
     pub fc: Vec<u32>,
     pub far_tab: Tab64,
     pub sw_same: bool,
@@ -531,6 +544,10 @@ impl Nm {
             sw_pi1: envb("NM_PI1", false),
             sw_kty: envb("NM_KTY", true),
             pos: Tab64::new(12),
+            syn_budget: 0,
+            syn_limit: std::env::var("NM_SYN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(256),
+            conv_depth: 0,
+            pi_depth: 0,
             fc: Vec::new(),
             far_tab: Tab64::new(10),
             sw_same: envb("NM_SAMENODE", true),

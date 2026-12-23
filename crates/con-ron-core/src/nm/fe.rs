@@ -1182,6 +1182,9 @@ impl Fe {
                 _ => &M_TYPE_MISMATCH_OPAQUE,
             }));
         }
+        if m.poison {
+            return Err(internal("nm: a packed field overflowed"));
+        }
         let t4 = instr_now();
         self.st.i_nm += t4 - t3;
         // install

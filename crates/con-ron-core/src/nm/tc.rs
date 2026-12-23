@@ -19,6 +19,23 @@ fn inv(m: &[u32]) -> CheckError {
 }
 
 impl Nm {
+    /// A failure inside an optional rule (`NM_SPEC=1`): "the rule does not apply" instead of
+    /// rejecting the declaration.  Internal errors (probe budget included) always propagate.
+    #[inline]
+    pub fn soft<T>(&mut self, r: R<T>) -> R<Option<T>> {
+        match r {
+            Ok(x) => Ok(Some(x)),
+            Err(CheckError::Internal(m)) => Err(CheckError::Internal(m)),
+            Err(e) => {
+                if self.sw_spec && !self.probe_out && !self.poison {
+                    self.c.soft += 1;
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
     // ------------------------------------------------------------ inference on nodes
     #[inline]
     pub fn is_pi_like(&self, v: u32) -> bool {
@@ -312,7 +329,20 @@ impl Nm {
             return Err(inv(&M_PROP));
         }
         let rs = self.cinfo[t as usize].res_sort;
-        let gs: Option<u32> = if rs != NONE32 {
+        let gs: Option<u32> = if rs != NONE32 && self.sw_guardi {
+            // the family's sort AT THESE LEVELS (a stored `Sort u` is a proposition at u := 0)
+            let lps = self.cinfo[t as usize].lps;
+            if self.ll_len(us) != self.cinfo[t as usize].nlps {
+                return Err(inv(&M_PROP));
+            }
+            let inst = self.inst_mk(lps, us);
+            let l = self.linst(rs, inst);
+            if self.zeroness(l).is_none() {
+                None
+            } else {
+                Some(l)
+            }
+        } else if rs != NONE32 {
             if self.lv_is_zero(rs) {
                 Some(0)
             } else {
@@ -464,6 +494,11 @@ impl Nm {
                 self.infer_val_full(x.b)?;
                 self.infer_val(v)?
             }
+            V_LAMTY => {
+                // the type of a lambda closure: the lambda itself is checked at the full grade
+                self.infer(x.a, x.b, true)?;
+                self.infer_val(v)?
+            }
             _ => self.infer_val(v)?,
         };
         self.vals[v as usize].flags |= VF_FULL;
@@ -477,6 +512,8 @@ impl Nm {
             Some(ps) => {
                 if ps.is_empty() {
                     1
+                } else if self.zstrict {
+                    0 // a proposition at some level assignments only
                 } else {
                     2
                 }
@@ -715,7 +752,7 @@ impl Nm {
     pub fn fast_class(&mut self, v: u32) -> R<u8> {
         let x = self.vals[v as usize];
         let c = x.flags & VF_CLASS;
-        if c != 0 {
+        if c != 0 && (c == 1 || !self.zstrict || x.flags & VF_NEVER != 0) {
             return Ok(c);
         }
         let r = match x.tag {
@@ -730,8 +767,29 @@ impl Nm {
         };
         if r != 0 {
             self.vals[v as usize].flags |= r;
+            if r == 2 && self.zstrict {
+                self.vals[v as usize].flags |= VF_NEVER;
+            }
         }
         Ok(r)
+    }
+    /// 1: a proof at every level assignment; 2: at none; 0: unknown or at some only.
+    pub fn strict_class(&mut self, v: u32) -> R<u8> {
+        let fl = self.vals[v as usize].flags;
+        if fl & VF_CLASS == 1 {
+            return Ok(1);
+        }
+        if fl & VF_NEVER != 0 {
+            return Ok(2);
+        }
+        if fl & VF_CLASS == 0 && !self.sw_pifast {
+            // without the readers: only the tags that are never proofs
+        }
+        let saved = self.zstrict;
+        self.zstrict = true;
+        let r = self.fast_class(v);
+        self.zstrict = saved;
+        r
     }
     pub fn is_prop_type(&mut self, t: u32) -> R<bool> {
         let tt = self.infer_val(t)?;
@@ -866,6 +924,11 @@ impl Nm {
             return Ok(false);
         }
         let (fa, fb);
+        if x.tag == V_LAMTY && !self.sw_samelt {
+            // a lambda's TYPE is not a function of the frame entries' values (it depends on their
+            // types): no congruence from entry equality; Pi congruence decides
+            return Ok(false);
+        }
         if x.tag == V_THUNK || x.tag == V_LAM || x.tag == V_PI || x.tag == V_LAMTY {
             if x.a != y.a {
                 return Ok(false);
@@ -907,7 +970,40 @@ impl Nm {
         }
         self.c.same_try += 1;
         for (p, q) in pend {
-            if !self.conv_t(p, q, 0)? {
+            if !self.sw_sameh {
+                if !self.conv_t(p, q, 0)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            // the entries must be EQUAL (not merely "equal unless one is a proof"): both proofs
+            // at every level assignment, or both never proofs and convertible, or members of
+            // one type and convertible
+            let cp = self.strict_class(p)?;
+            let cq = self.strict_class(q)?;
+            if cp == 1 && cq == 1 {
+                self.c.same_pp += 1;
+                continue;
+            }
+            if cp == 2 && cq == 2 {
+                self.c.same_nn += 1;
+                if !self.conv_t(p, q, 0)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            self.c.same_ty += 1;
+            let r = self.infer_val(p);
+            let tp = match self.soft(r)? {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            let r = self.infer_val(q);
+            let tq = match self.soft(r)? {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            if !self.conv_ty(tp, tq)? || !self.conv_t(p, q, ST)? {
                 return Ok(false);
             }
         }
@@ -921,7 +1017,13 @@ impl Nm {
             return Ok(true);
         }
         // proof irrelevance, on the unreduced sides (types are never proofs)
-        if fl & TY == 0 && self.is_proof(a)? {
+        let pr = if fl & TY == 0 {
+            let r = self.is_proof(a);
+            self.soft(r)? == Some(true)
+        } else {
+            false
+        };
+        if pr {
             if self.sw_pi1 {
                 return Ok(true);
             }
@@ -977,7 +1079,7 @@ impl Nm {
             return Ok(0);
         }
         let mut r = ST;
-        if fl & UP != 0 && (fl & TY != 0 || self.fast_class(a)? == 2) {
+        if fl & UP != 0 && (fl & TY != 0 || (if self.sw_upstrict { self.strict_class(a)? } else { self.fast_class(a)? }) == 2) {
             r |= UP;
         }
         Ok(r)
@@ -1246,25 +1348,41 @@ impl Nm {
         }
         // eta
         if xa.tag == V_LAM && xb.tag != V_LAM {
-            if self.try_eta(a, b, fl)? {
+            let r = self.try_eta(a, b, fl);
+            if self.soft(r)? == Some(true) {
                 return Ok(true);
             }
         } else if xb.tag == V_LAM && xa.tag != V_LAM {
-            if self.try_eta(b, a, fl)? {
+            let r = self.try_eta(b, a, fl);
+            if self.soft(r)? == Some(true) {
                 return Ok(true);
             }
         }
-        if self.try_receta(a, b, fl)? || self.try_receta(b, a, fl)? {
+        let r = self.try_receta(a, b, fl);
+        if self.soft(r)? == Some(true) {
+            return Ok(true);
+        }
+        let r = self.try_receta(b, a, fl);
+        if self.soft(r)? == Some(true) {
             return Ok(true);
         }
         // structure eta
-        if self.try_seta(a, b)? || self.try_seta(b, a)? {
+        let r = self.try_seta(a, b);
+        if self.soft(r)? == Some(true) {
             self.c.conv_seta += 1;
             return Ok(true);
         }
-        if fl & TY == 0 && self.try_unit(a, b)? {
-            self.c.conv_unit += 1;
+        let r = self.try_seta(b, a);
+        if self.soft(r)? == Some(true) {
+            self.c.conv_seta += 1;
             return Ok(true);
+        }
+        if fl & TY == 0 {
+            let r = self.try_unit(a, b);
+            if self.soft(r)? == Some(true) {
+                self.c.conv_unit += 1;
+                return Ok(true);
+            }
         }
         Ok(false)
     }

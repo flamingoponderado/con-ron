@@ -237,7 +237,7 @@ pub const V_THUNK: u8 = 13; // a=node (App/Let), b=frame : unevaluated
 
 pub const VF_CLASS: u8 = 3; // 0 unknown, 1 proof, 2 not a proof
 pub const VF_FULL: u8 = 4; // full-grade inference done
-pub const VF_NOIOTA: u8 = 8;
+pub const VF_NEVER: u8 = 8; // class 2 in the strict sense: never a proof at any level assignment
 
 /// 24 bytes.
 #[derive(Clone, Copy)]
@@ -443,6 +443,10 @@ pub struct Cnt {
     pub subst_nodes: u64,
     pub same_try: u64,
     pub same_ok: u64,
+    pub same_pp: u64,
+    pub same_nn: u64,
+    pub same_ty: u64,
+    pub soft: u64,
     pub pos_up_closed: u64,
     pub pos_up_open: u64,
     pub pos_noup: u64,
@@ -464,6 +468,14 @@ pub struct Nm {
     pub sw_uf: u8,
     pub sw_pi1: bool,
     pub sw_strict: u8,
+    pub sw_guardi: bool,
+    pub sw_sameh: bool,
+    pub sw_samelt: bool,
+    pub sw_upstrict: bool,
+    pub sw_spec: bool,
+    pub zstrict: bool,
+    /// sticky: a packed field overflowed; every later check is rejected
+    pub poison: bool,
     pub org: Vec<u64>,
     pub red: Vec<u32>,
     pub whist: HashMap<(u8, u32), u64>,
@@ -594,6 +606,13 @@ impl Nm {
             sw_red: envb("NM_RED", true),
             sw_strict: std::env::var("NM_STRICT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
             sw_kty: envb("NM_KTY", true),
+            sw_guardi: envb("NM_GUARDI", true),
+            sw_sameh: envb("NM_SAMEH", true),
+            sw_samelt: envb("NM_SAMELT", false),
+            sw_upstrict: envb("NM_UPSTRICT", true),
+            sw_spec: envb("NM_SPEC", false),
+            zstrict: false,
+            poison: false,
             pos: Tab64::new(12),
             syn_budget: 0,
             syn_limit: std::env::var("NM_SYN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
@@ -696,6 +715,13 @@ impl Nm {
         self.guard_ok.clear();
     }
 
+    /// A table outgrew its 32-bit (31-bit for values) id space: no id may wrap, so stop the process.
+    #[cold]
+    pub fn cap_abort(&self, what: &str) -> ! {
+        eprintln!("con-ron: rejected: nm capacity exceeded ({})", what);
+        std::process::exit(1)
+    }
+
     pub fn note_peaks(&mut self) {
         let c = &mut self.c;
         c.peak_vals = c.peak_vals.max(self.vals.len() as u64);
@@ -738,6 +764,9 @@ impl Nm {
             L_PARAM => LF_PARAM,
             _ => LF_ZERO,
         };
+        if self.lv.len() >= u32::MAX as usize - 1 {
+            self.cap_abort("levels");
+        }
         let i = self.lv.len() as u32;
         self.lv.push(Lv { tag, flags, a, b });
         self.lv_tree.push(None);
@@ -832,6 +861,9 @@ impl Nm {
         if let Some(&i) = self.ll_map.get(xs) {
             return i;
         }
+        if self.ll.len() + xs.len() >= u32::MAX as usize - 1 {
+            self.cap_abort("level lists");
+        }
         let i = self.ll_idx.len() as u32;
         let off = self.ll.len() as u32;
         self.ll.extend_from_slice(xs);
@@ -878,6 +910,9 @@ impl Nm {
         }
         if let Some(&i) = self.inst_map.get(&(lps, us)) {
             return i;
+        }
+        if self.insts.len() >= u32::MAX as usize - 1 {
+            self.cap_abort("level instances");
         }
         let i = self.insts.len() as u32;
         self.insts.push((lps, us));
@@ -1125,6 +1160,9 @@ impl Nm {
         };
         let r = match v {
             ENodeView::BVar(i) => {
+                if i >= (1 << 30) {
+                    return Err(internal("nm: bound variable index too large"));
+                }
                 let m = if i < 63 { 1u64 << i } else { OVF };
                 let rng = (i + 1).min(1 << 30) as u32;
                 self.push_node_raw(N_BVAR, v_u32(rng - 1), 0, 0, 0, rng, m)
@@ -1168,6 +1206,9 @@ impl Nm {
             }
             ENodeView::Lit(l) => self.mk_lit_node(&l),
             ENodeView::Proj(n, i, x) => {
+                if (i as u64) > u32::MAX as u64 {
+                    return Err(internal("nm: projection index too large"));
+                }
                 let c = self.cid_of(n.word);
                 let x = self.cv_node(&x)?;
                 let nx = self.nd[x as usize];
@@ -1283,7 +1324,7 @@ impl Nm {
                     ReducibilityHint::Opaque => rank = 0,
                     ReducibilityHint::Abbrev => rank = u64::MAX,
                     ReducibilityHint::Regular(x) => {
-                        rank = x + 1;
+                        rank = x.saturating_add(1);
                         regular = true
                     }
                 }
@@ -1295,16 +1336,16 @@ impl Nm {
                 let ci = &mut self.cinfo[c as usize];
                 ci.eta = caps.eta;
                 ci.never_zero = caps.never_zero;
-                ci.nparams = caps.nparams as u32;
-                ci.nidx = caps.n_idx as u32;
+                ci.nparams = u32c(caps.nparams as u64)?;
+                ci.nidx = u32c(caps.n_idx as u64)?;
                 ci.ctors = ctors;
             }
             IConstantInfo::CtorInfo(_, np, nf, t) => {
                 kind = K_CTOR;
                 let ind = self.cid_of(t.word);
                 let ci = &mut self.cinfo[c as usize];
-                ci.cnp = *np as u32;
-                ci.cnf = *nf as u32;
+                ci.cnp = u32c(*np as u64)?;
+                ci.cnf = u32c(*nf as u64)?;
                 ci.induct = ind;
             }
             IConstantInfo::RecInfo(_, mi, rp, isk, rules) => {
@@ -1347,11 +1388,11 @@ impl Nm {
                             (1u8, l, off, ps.len() as u32)
                         }
                     };
-                    rs.push(Rule { ctor, nfields: r.nfields as u32, body: if ok { b } else { 0 }, fire, lvls, pin_off, pin_len });
+                    rs.push(Rule { ctor, nfields: u32c(r.nfields as u64)?, body: if ok { b } else { 0 }, fire, lvls, pin_off, pin_len });
                 }
                 let ci = &mut self.cinfo[c as usize];
-                ci.mi = *mi as u32;
-                ci.rp = *rp as u32;
+                ci.mi = u32c(*mi as u64)?;
+                ci.rp = u32c(*rp as u64)?;
                 ci.isk = *isk;
                 ci.rules = rs;
             }
@@ -1388,7 +1429,7 @@ impl Nm {
                     bodies.push(self.cv_node(b)?);
                 }
                 self.cinfo[c as usize].tbl =
-                    Some(Box::new(Tbl { ctor, np: t.num_params as u32, nf: t.num_fields as u32, lps, bodies }));
+                    Some(Box::new(Tbl { ctor, np: u32c(t.num_params as u64)?, nf: u32c(t.num_fields as u64)?, lps, bodies }));
                 Ok(true)
             }
         }
@@ -1447,6 +1488,9 @@ impl Nm {
         let r = self.far_tab.get(key);
         if r != 0 {
             return r;
+        }
+        if self.fc.len() + 5 >= u32::MAX as usize {
+            self.cap_abort("far cells");
         }
         let id = self.fc.len() as u32;
         let (nlen, njump, nvd) = if next == 0 {
@@ -1548,6 +1592,9 @@ impl Nm {
             vd = vd.max(self.vals[v as usize].vd);
         }
         let o = self.fw.len();
+        if o + FH + n >= u32::MAX as usize {
+            self.cap_abort("frame words");
+        }
         self.fw.reserve(FH + n);
         self.fw.extend_from_slice(&[inst, vd, m as u32, (m >> 32) as u32, far, n as u32]);
         self.fw.extend_from_slice(buf);
@@ -1710,17 +1757,14 @@ impl Nm {
         self.c.subst_nodes += 1;
         let r = match y.tag {
             V_VAR => {
-                let t = self.subst_go(y.b, x, a, l, memo)?;
-                self.intern(V_VAR, y.a, t, 0)
+                // a variable above `x` whose type mentions `x` would be renamed by this; no such
+                // variable can occur in a type computed at a canonical variable (PO-1)
+                return Err(internal("nm: subst under a dependent variable"));
             }
             V_APP => {
                 let f = self.subst_go(y.a, x, a, l, memo)?;
                 let b = self.subst_go(y.b, x, a, l, memo)?;
-                if self.tag(f) == V_LAM {
-                    self.apply(f, b)?
-                } else {
-                    self.intern(V_APP, f, b, 0)
-                }
+                self.apply(f, b)?
             }
             V_PROJ => {
                 let s = self.subst_go(y.b, x, a, l, memo)?;
@@ -1791,6 +1835,9 @@ impl Nm {
             }
             i = (i + 1) & mask;
         }
+        if self.vals.len() >= (1usize << 31) - 1 {
+            self.cap_abort("values");
+        }
         let id = self.vals.len() as u32;
         if id as usize > self.dbg_max {
             panic!("nm: value limit");
@@ -1802,6 +1849,9 @@ impl Nm {
                 let f = self.vals[a as usize];
                 let x = self.vals[b as usize];
                 let (h, n) = if f.tag == V_APP { (f.head, f.nargs.saturating_add(1)) } else { (a, 1) };
+                if f.tag == V_APP && f.nargs == u16::MAX {
+                    self.poison = true; // spine longer than 65535: nargs would be wrong
+                }
                 (f.vd.max(x.vd), h, n)
             }
             V_PROJ => (self.vals[b as usize].vd, k, 0),
@@ -2053,6 +2103,16 @@ impl Nm {
             f = self.apply(f, a)?;
         }
         Ok(f)
+    }
+}
+
+/// A count read from the environment must fit 32 bits (never truncated silently).
+#[inline]
+pub fn u32c(x: u64) -> R<u32> {
+    if x > u32::MAX as u64 {
+        Err(internal("nm: count too large"))
+    } else {
+        Ok(x as u32)
     }
 }
 

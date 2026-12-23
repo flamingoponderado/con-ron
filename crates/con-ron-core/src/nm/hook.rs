@@ -98,7 +98,11 @@ impl Nm {
         let fr = self.fr_root(0);
         let vt = self.infer(val, fr, true)?;
         let dt = self.eval(ty, fr)?;
-        if self.conv_t(vt, dt, TYF)? {
+        let ok = self.conv_t(vt, dt, TYF)?;
+        if self.poison {
+            return Err(internal("nm: a packed field overflowed"));
+        }
+        if ok {
             Ok(())
         } else if thm {
             Err(CheckError::Invalid(code_points(&M_TYPE_MISMATCH_THM)))
@@ -327,6 +331,10 @@ pub fn report() {
     e("subst_nodes", c.subst_nodes);
     e("same_try", c.same_try);
     e("same_ok", c.same_ok);
+    e("same_pp", c.same_pp);
+    e("same_nn", c.same_nn);
+    e("same_ty", c.same_ty);
+    e("soft", c.soft);
     e("far_cells", (m.fc.len() / 5) as u64);
     e("pos_up_closed", c.pos_up_closed);
     e("pos_up_open", c.pos_up_open);

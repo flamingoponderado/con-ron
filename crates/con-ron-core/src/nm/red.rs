@@ -461,6 +461,9 @@ impl Nm {
                 return Ok(None);
             }
         };
+        if !self.nat_lit_stored()? {
+            return Ok(None);
+        }
         let a = self.vals[v.a as usize].b;
         let wa = self.whnf(a)?;
         if self.raw_nat_is_none(wa) {
@@ -719,7 +722,11 @@ impl Nm {
             (ci.lps, ci.nlps, ci.eta)
         };
         if isk {
-            let tm = self.infer_val(major)?;
+            let r = self.infer_val(major);
+            let tm = match self.soft(r)? {
+                Some(t) => t,
+                None => return Ok(major),
+            };
             let tmaj = self.whnf(tm)?;
             let h = self.head_of(tmaj);
             let hv = self.vals[h as usize];
@@ -757,7 +764,11 @@ impl Nm {
         if tc != rl.ctor || clps != tlps {
             return Ok(major);
         }
-        let tm = self.infer_val(major)?;
+        let r = self.infer_val(major);
+        let tm = match self.soft(r)? {
+            Some(t) => t,
+            None => return Ok(major),
+        };
         let tmaj = self.whnf(tm)?;
         let h = self.head_of(tmaj);
         let hv = self.vals[h as usize];
@@ -977,7 +988,11 @@ impl Nm {
                     if tg != V_PI && tg != V_LAMTY {
                         return Ok(None);
                     }
-                    let ta = self.infer_val_full(a)?;
+                    let r = self.infer_val_full(a);
+                    let ta = match self.soft(r)? {
+                        Some(t) => t,
+                        None => return Ok(None),
+                    };
                     let d = self.pi_dom(ct)?;
                     if !self.conv_ty(ta, d)? {
                         return Ok(None);

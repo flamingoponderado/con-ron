@@ -162,6 +162,7 @@ pub struct Fe {
     d_ind: u32,
     d_other: u32,
     d_miss: u32,
+    parse_only: bool,
     pub st: Stat,
 }
 
@@ -960,6 +961,10 @@ impl Fe {
             }
             LineRec::Expr(i, e) => self.slow_expr(*i, e)?,
             LineRec::Decl(d) => {
+                if self.parse_only {
+                    self.n_decl += 1;
+                    return Ok(j);
+                }
                 let t0 = instr_now();
                 let r = self.decl(d);
                 self.st.i_decl += instr_now() - t0;
@@ -1700,6 +1705,7 @@ fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
         d_ind: envu("NM_FE_DIND", 0),
         d_other: envu("NM_FE_DOTHER", u32::MAX),
         d_miss: envu("NM_FE_DMISS", 2),
+        parse_only: std::env::var_os("NM_FE_PARSEONLY").is_some(),
         st: Stat::default(),
     });
     fe.pset_map.insert(Vec::new(), 0);

@@ -1603,7 +1603,9 @@ impl Fe {
 /// The whole run, or `None`: the old pipeline must decide.
 pub fn run<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> Option<u8> {
     let stats = std::env::var_os("NM_FE_STATS").is_some();
-    let nofb = std::env::var_os("NM_FE_NOFB").is_some();
+    // default: this path rejects by itself (message and fold position); `NM_FE_FB=1`: any failure
+    // is handed to the stock pipeline instead.  A bail always is.
+    let nofb = std::env::var_os("NM_FE_FB").is_none();
     let verified = a.verified;
     let mut fe = match setup(io, a) {
         Some(f) => f,
@@ -1664,16 +1666,22 @@ pub fn run<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> Option<u8> {
                 None
             };
             if code.is_none() {
-                // a fresh module state for the old pipeline
-                unsafe {
-                    super::NM = std::ptr::null_mut();
-                    super::hook::DECL_KIND = 0;
-                }
+                stock_mode();
             }
             std::mem::forget(fe);
             code
         }
     }
+}
+
+/// A fresh module state, switched off: the pipeline that runs next is stock con-ron.
+pub fn stock_mode() {
+    unsafe {
+        FE_ON = false;
+        super::NM = std::ptr::null_mut();
+        super::hook::DECL_KIND = 0;
+    }
+    nm().on = false;
 }
 
 fn envu(k: &str, d: u32) -> u32 {

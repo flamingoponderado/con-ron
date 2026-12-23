@@ -461,9 +461,23 @@ pub fn check_main<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> u8 {
     if crate::nm::fe::enabled() {
         // UNVERIFIED prototype: nm's own front end; `None` = the pipeline below decides
         if let Some(c) = crate::nm::fe::run(io, a, file) {
+            if std::env::var_os("NM_FE_XCHK").is_some() {
+                // debug: the stock pipeline (nm off) must give the same verdict
+                crate::nm::fe::stock_mode();
+                let c2 = check_main_old(io, a, file);
+                if (c == 0) != (c2 == 0) {
+                    eprintln!("NMFE XCHK MISMATCH: native exit {} stock exit {}", c, c2);
+                    return 70;
+                }
+                eprintln!("NMFE xchk ok");
+            }
             return c;
         }
     }
+    check_main_old(io, a, file)
+}
+
+pub fn check_main_old<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> u8 {
     let verified = a.verified;
     let mode = if verified { CheckMode::Verified } else { CheckMode::Trusted };
     let mut st = AState::empty();

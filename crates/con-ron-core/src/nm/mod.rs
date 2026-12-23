@@ -525,6 +525,10 @@ pub struct Nm {
     pub ls_conv: HashMap<u32, u32>,
     pub insts: Vec<(u32, u32)>,
     pub inst_map: HashMap<(u32, u32), u32>,
+    pub inst_tab: Tab64,
+    pub sw_cc: bool,
+    /// per constant: its value at the empty level list in the current region (0 = not made)
+    pub cval: Vec<u32>,
     pub linst_memo: Tab64,
     pub lsinst_memo: Tab64,
     pub lveq_memo: HashMap<(u32, u32), bool>,
@@ -647,6 +651,9 @@ impl Nm {
             ls_conv: HashMap::new(),
             insts: vec![(0, 0)],
             inst_map: HashMap::new(),
+            inst_tab: Tab64::new(12),
+            sw_cc: envb("NM_CC", true),
+            cval: Vec::new(),
             linst_memo: Tab64::new(12),
             lsinst_memo: Tab64::new(12),
             lveq_memo: HashMap::new(),
@@ -713,6 +720,9 @@ impl Nm {
         self.far_tab.clear();
         self.spf.clear();
         self.guard_ok.clear();
+        for x in self.cval.iter_mut() {
+            *x = 0;
+        }
     }
 
     /// A table outgrew its 32-bit (31-bit for values) id space: no id may wrap, so stop the process.
@@ -908,7 +918,13 @@ impl Nm {
         if self.ll_len(lps) == 0 {
             return 0;
         }
-        if let Some(&i) = self.inst_map.get(&(lps, us)) {
+        let key = ((lps as u64) << 32) | us as u64; // lps != 0 here
+        if self.sw_cc {
+            let r = self.inst_tab.get(key);
+            if r != 0 {
+                return r;
+            }
+        } else if let Some(&i) = self.inst_map.get(&(lps, us)) {
             return i;
         }
         if self.insts.len() >= u32::MAX as usize - 1 {
@@ -916,7 +932,11 @@ impl Nm {
         }
         let i = self.insts.len() as u32;
         self.insts.push((lps, us));
-        self.inst_map.insert((lps, us), i);
+        if self.sw_cc {
+            self.inst_tab.put(key, i);
+        } else {
+            self.inst_map.insert((lps, us), i);
+        }
         i
     }
     pub fn linst(&mut self, l: u32, inst: u32) -> u32 {
@@ -1997,6 +2017,22 @@ impl Nm {
                 Ok(self.intern(V_SORT, l, 0, 0))
             }
             N_CONST => {
+                if nd.b == 0 && self.sw_cc {
+                    // no level arguments: one value per constant and region
+                    let c = nd.a as usize;
+                    if c < self.cval.len() {
+                        let v = self.cval[c];
+                        if v != 0 {
+                            return Ok(v);
+                        }
+                    } else {
+                        let l = self.cinfo.len();
+                        self.cval.resize(l, 0);
+                    }
+                    let v = self.intern(V_CONST, nd.a, 0, 0);
+                    self.cval[c] = v;
+                    return Ok(v);
+                }
                 let ls = self.lsinst(nd.b, self.fw[env as usize]);
                 Ok(self.intern(V_CONST, nd.a, ls, 0))
             }

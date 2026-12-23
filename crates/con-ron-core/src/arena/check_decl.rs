@@ -235,12 +235,15 @@ pub fn check_defn_decl(
     value: &EIdx,
     hint: &ReducibilityHint,
 ) -> Result<IFEnv, CheckError> {
-    match check_constant_val(pers, st, mode, &fe, cv, true, false, false) {
+    crate::nm::hook::set_kind(1);
+    let r0 = match check_constant_val(pers, st, mode, &fe, cv, true, false, false) {
         Err(e) => Err(e),
-        Ok(()) => match check_defn_val(pers, st, mode, &fe, cv, value, hint) {
-            Err(e) => Err(e),
-            Ok(ci) => check_defn_pins(pers, st, mode, pins, fe, ci, &cv.name),
-        },
+        Ok(()) => check_defn_val(pers, st, mode, &fe, cv, value, hint),
+    };
+    crate::nm::hook::set_kind(0);
+    match r0 {
+        Err(e) => Err(e),
+        Ok(ci) => check_defn_pins(pers, st, mode, pins, fe, ci, &cv.name),
     }
 }
 
@@ -456,12 +459,15 @@ pub fn check_thm_decl(
     cv: &IConstantVal,
     value: &EIdx,
 ) -> Result<IFEnv, CheckError> {
-    match check_constant_val(pers, st, mode, &fe, cv, false, false, false) {
+    crate::nm::hook::set_kind(2);
+    let r0 = match check_constant_val(pers, st, mode, &fe, cv, false, false, false) {
         Err(e) => Err(e),
-        Ok(()) => match check_thm_val(pers, st, mode, &fe, cv, value) {
-            Err(e) => Err(e),
-            Ok(ci) => Ok(ifenv_push(pers, fe, ci)),
-        },
+        Ok(()) => check_thm_val(pers, st, mode, &fe, cv, value),
+    };
+    crate::nm::hook::set_kind(0);
+    match r0 {
+        Err(e) => Err(e),
+        Ok(ci) => Ok(ifenv_push(pers, fe, ci)),
     }
 }
 

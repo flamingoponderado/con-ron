@@ -1,0 +1,310 @@
+//! nm entry points called from con-ron's declaration checks.
+use super::tc::TYF;
+use super::*;
+use crate::arena::decl_check::{M_THM_NOT_PROP, M_TYPE_MISMATCH_DEFN, M_TYPE_MISMATCH_THM};
+use crate::arena::pins::*;
+
+pub static mut DECL_KIND: u8 = 0; // set by the declaration arms: 1 = definition, 2 = theorem
+pub static mut NM_NS: u64 = 0;
+
+pub fn set_kind(k: u8) {
+    unsafe { DECL_KIND = k }
+}
+
+impl Nm {
+    fn load_pins(&mut self) -> R<()> {
+        if self.pins_ok {
+            return Ok(());
+        }
+        let st = self.st();
+        macro_rules! pin {
+            ($f:ident) => {{
+                let w = $f(st)?.word;
+                self.cid_of(w)
+            }};
+        }
+        let p = super::Pins {
+            nat: pin!(pin_nat),
+            nat_zero: pin!(pin_nat_zero),
+            nat_succ: pin!(pin_nat_succ),
+            ops: [
+                pin!(pin_nat_add),
+                pin!(pin_nat_sub),
+                pin!(pin_nat_mul),
+                pin!(pin_nat_pow),
+                pin!(pin_nat_beq),
+                pin!(pin_nat_ble),
+                pin!(pin_nat_div),
+                pin!(pin_nat_mod),
+                pin!(pin_nat_gcd),
+                pin!(pin_nat_land),
+                pin!(pin_nat_lor),
+                pin!(pin_nat_xor),
+                pin!(pin_nat_shift_left),
+                pin!(pin_nat_shift_right),
+            ],
+            bool_true: pin!(pin_bool_true),
+            bool_false: pin!(pin_bool_false),
+            string: pin!(pin_string),
+            string_of_byte_array: pin!(pin_string_of_byte_array),
+            string_of_list: pin!(pin_string_of_list),
+            byte_array: pin!(pin_byte_array),
+            byte_array_mk: pin!(pin_byte_array_mk),
+            array: pin!(pin_array),
+            array_mk: pin!(pin_array_mk),
+            uint8: pin!(pin_uint8),
+            uint8_of_nat: pin!(pin_uint8_of_nat),
+            list: pin!(pin_list),
+            list_nil: pin!(pin_list_nil),
+            list_cons: pin!(pin_list_cons),
+            char_: pin!(pin_char),
+            char_of_nat: pin!(pin_char_of_nat),
+            byte_array_size: pin!(pin_byte_array_size),
+            byte_array_get: pin!(pin_byte_array_get_as_nat),
+            eager_reduce: pin!(pin_eager_reduce),
+            sorry_ax: pin!(pin_sorry_ax),
+        };
+        self.p = p;
+        self.pins_ok = true;
+        Ok(())
+    }
+
+    fn enter(&mut self, pers: &PersTier, st: &mut AState, fe: &IFEnv) -> R<()> {
+        self.pers = pers as *const PersTier;
+        self.st = st as *mut AState;
+        self.fe = fe as *const IFEnv;
+        self.eager = false;
+        self.load_pins()
+    }
+
+    fn boundary(&mut self) {
+        self.c.decls += 1;
+        self.note_peaks();
+        if !self.sw_retain || self.vals.len() > self.flush_limit || self.fw.len() > 8 * self.flush_limit {
+            self.flush();
+        }
+    }
+
+    fn do_type(&mut self, cv: &IConstantVal) -> R<u32> {
+        let ty = self.cv_node(&cv.ty)?;
+        let fr = self.fr_root(0);
+        let t = self.infer(ty, fr, true)?;
+        self.ensure_sort(t)
+    }
+
+    fn do_value(&mut self, cv: &IConstantVal, value: &EIdx, thm: bool) -> R<()> {
+        let ty = self.cv_node(&cv.ty)?;
+        let val = self.cv_node(value)?;
+        let fr = self.fr_root(0);
+        let vt = self.infer(val, fr, true)?;
+        let dt = self.eval(ty, fr)?;
+        if self.conv_t(vt, dt, TYF)? {
+            Ok(())
+        } else if thm {
+            Err(CheckError::Invalid(code_points(&M_TYPE_MISMATCH_THM)))
+        } else {
+            Err(CheckError::Invalid(code_points(&M_TYPE_MISMATCH_DEFN)))
+        }
+    }
+}
+
+fn handled(st: &mut AState, cv: &IConstantVal) -> bool {
+    let k = unsafe { DECL_KIND };
+    if k == 0 || !nm().on {
+        return false;
+    }
+    !matches!(crate::arena::core::nat_op_name(st, &cv.name), Ok(true) | Err(_))
+}
+
+/// The declared type is a type (replaces infer + ensure-sort in `check_constant_val`).
+pub fn check_type(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantVal) -> Option<R<()>> {
+    if !handled(st, cv) {
+        return None;
+    }
+    let t0 = std::time::Instant::now();
+    let m = nm();
+    m.boundary();
+    let r = match m.enter(pers, st, fe) {
+        Err(e) => Err(e),
+        Ok(()) => m.do_type(cv).map(|_| ()),
+    };
+    unsafe { NM_NS += t0.elapsed().as_nanos() as u64 }
+    Some(r)
+}
+
+/// The value against the declared type; for a theorem, first that the statement is a proposition.
+pub fn check_value(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantVal, value: &EIdx, thm: bool) -> Option<R<()>> {
+    if !handled(st, cv) {
+        return None;
+    }
+    let t0 = std::time::Instant::now();
+    let m = nm();
+    let r = match m.enter(pers, st, fe) {
+        Err(e) => Err(e),
+        Ok(()) => m.do_value(cv, value, thm),
+    };
+    unsafe { NM_NS += t0.elapsed().as_nanos() as u64 }
+    Some(r)
+}
+
+pub fn thm_is_prop(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantVal) -> Option<R<()>> {
+    if !handled(st, cv) {
+        return None;
+    }
+    let m = nm();
+    let r = match m.enter(pers, st, fe) {
+        Err(e) => Err(e),
+        Ok(()) => match m.do_type(cv) {
+            Err(e) => Err(e),
+            Ok(u) => {
+                if m.lv_eq(u, 0) {
+                    Ok(())
+                } else {
+                    Err(CheckError::Invalid(code_points(&M_THM_NOT_PROP)))
+                }
+            }
+        },
+    };
+    Some(r)
+}
+
+pub fn report() {
+    let m = nm();
+    if !m.sw_stats {
+        return;
+    }
+    m.note_peaks();
+    let c = &m.c;
+    let e = |s: &str, v: u64| eprintln!("NM {:<18} {}", s, v);
+    eprintln!(
+        "NM switches on={} lamty={} iota={} kty={} pi1={} pifast={} uf={} retain={} trim={} neg={} flush={}",
+        m.on, m.sw_lamty, m.sw_iota, m.sw_kty, m.sw_pi1, m.sw_pifast, m.sw_uf, m.sw_retain, m.sw_trim, m.sw_neg, m.flush_limit
+    );
+    e("ns_in_nm", unsafe { NM_NS });
+    e("decls", c.decls);
+    e("flushes", c.flushes);
+    e("nodes", m.nd.len() as u64);
+    e("node_bytes", (m.nd.len() * 24) as u64);
+    e("levels", m.lv.len() as u64);
+    e("level_insts", m.insts.len() as u64);
+    e("consts", m.cinfo.len() as u64);
+    e("vals_new", c.vals_new);
+    e("vals_found", c.vals_found);
+    e("frames_new", c.fr_new);
+    e("frames_found", c.fr_found);
+    e("fr_calls", c.fr_calls);
+    e("fr_same", c.fr_same);
+    e("peak_vals", c.peak_vals);
+    e("peak_val_bytes", c.peak_vals * 40);
+    e("peak_frame_words", c.peak_fw);
+    e("peak_frame_bytes", c.peak_fw * 4);
+    e("peak_ty_entries", c.peak_ty);
+    e("thunks", c.eval_calls);
+    e("force", c.force);
+    e("ty_hit", c.ty_hit);
+    e("ty_miss", c.ty_miss);
+    e("tyv_hit", c.tyv_hit);
+    e("tyv_miss", c.tyv_miss);
+    e("beta", c.beta);
+    e("beta_skip", c.beta_skip);
+    e("zeta", c.zeta);
+    e("delta", c.delta);
+    e("iota", c.iota);
+    e("iota_k", c.iota_k);
+    e("iota_eta", c.iota_eta);
+    e("iota_cert", c.iota_cert);
+    e("proj", c.proj);
+    e("natop", c.natop);
+    e("whnf_calls", c.whnf_calls);
+    e("whnf_hit", c.whnf_hit);
+    e("wcc_calls", c.wcc_calls);
+    e("wcc_hit", c.wcc_hit);
+    e("conv_calls", c.conv_calls);
+    e("conv_uf", c.conv_uf);
+    e("conv_pos", c.conv_pos);
+    e("conv_neg", c.conv_neg);
+    e("conv_quick", c.conv_quick);
+    e("conv_true", c.conv_true);
+    e("conv_false", c.conv_false);
+    e("conv_lazy_steps", c.conv_lazy_steps);
+    e("conv_spine", c.conv_spine);
+    e("conv_spine_ok", c.conv_spine_ok);
+    e("conv_stuck", c.conv_stuck);
+    e("conv_eta", c.conv_eta);
+    e("conv_seta", c.conv_seta);
+    e("conv_unit", c.conv_unit);
+    e("lam_typed", c.lam_typed);
+    e("lam_infer", c.lam_infer);
+    e("eta_typed", c.eta_typed);
+    e("eta_infer", c.eta_infer);
+    e("binders", c.binders);
+    e("unions", c.unions);
+    e("substs", c.substs);
+    e("subst_nodes", c.subst_nodes);
+    e("same_try", c.same_try);
+    e("same_ok", c.same_ok);
+    e("far_cells", (m.fc.len() / 5) as u64);
+    e("pos_up_closed", c.pos_up_closed);
+    e("pos_up_open", c.pos_up_open);
+    e("pos_noup", c.pos_noup);
+    e("is_proof_slow", c.is_proof_slow);
+    e("lv_eq_slow", c.lv_eq_slow);
+}
+
+impl Nm {
+    pub fn cname(&self, c: u32) -> String {
+        let n = NIdx::of_word(self.cinfo[c as usize].name);
+        match crate::arena::monad::read_name(self.pers(), self.st(), &n) {
+            Ok(nm) => crate::kernel::name::render(&nm).iter().filter_map(|&c| char::from_u32(c)).collect(),
+            Err(_) => format!("?{}", c),
+        }
+    }
+    pub fn show_node(&self, n: u32, d: u32) -> String {
+        let nd = self.nd[n as usize];
+        if d == 0 {
+            return "..".into();
+        }
+        match nd.tag {
+            N_BVAR => format!("#{}", nd.a),
+            N_SORT => format!("Sort{}", nd.a),
+            N_CONST => self.cname(nd.a),
+            N_APP => format!("({} {})", self.show_node(nd.a, d), self.show_node(nd.b, d - 1)),
+            N_LAM => format!("(fun {} => {})", self.show_node(nd.a, d - 1), self.show_node(nd.b, d - 1)),
+            N_PI => format!("(Pi {}, {})", self.show_node(nd.a, d - 1), self.show_node(nd.b, d - 1)),
+            N_LET => format!("(let {}; {})", self.show_node(nd.b, d - 1), self.show_node(nd.c, d - 1)),
+            N_NAT => format!("{}", nd.a),
+            N_PROJ => format!("{}.{}", self.show_node(nd.b, d - 1), nd.c),
+            _ => "lit".into(),
+        }
+    }
+    pub fn show_fr(&self, f: u32, d: u32) -> String {
+        let n = self.fw[f as usize + 5] as usize;
+        let mut s = format!("[m{:x}", self.fr_mask(f));
+        for k in 0..n {
+            s += &format!(" {}", self.show(self.fw[f as usize + FH + k], d));
+        }
+        s + "]"
+    }
+    pub fn show(&self, v: u32, d: u32) -> String {
+        let x = self.vals[v as usize];
+        if d == 0 {
+            return format!("@{}", v);
+        }
+        match x.tag {
+            V_SORT => format!("Sort{}", x.a),
+            V_NAT => format!("{}", x.a),
+            V_BIG => format!("big{}", x.a),
+            V_STR => "str".into(),
+            V_BYTES => "bytes".into(),
+            V_CONST => self.cname(x.a),
+            V_VAR => format!("x{}:@{}", x.a, x.b),
+            V_LAM => format!("LAM@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
+            V_PI => format!("PI@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
+            V_LAMTY => format!("LAMTY@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
+            V_THUNK => format!("TH@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
+            V_APP => format!("({} {})", self.show(x.a, d), self.show(x.b, d - 1)),
+            V_PROJ => format!("{}.{}", self.show(x.b, d - 1), x.head),
+            _ => "?".into(),
+        }
+    }
+}

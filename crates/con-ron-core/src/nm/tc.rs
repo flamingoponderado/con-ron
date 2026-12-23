@@ -1,0 +1,1230 @@
+//! nm typing and conversion.
+use super::*;
+use crate::arena::core::{
+    proj_miss_error, M_APP_MISMATCH, M_BYTES, M_FN, M_INVALID_PROJ, M_LET_VALUE, M_LEVELS, M_NAT, M_NAT_NUMERAL_TOO_BIG,
+    M_NOENTRY, M_OTHER_STRUCT, M_PARAMS, M_PROJ_NO_SORT, M_PROP, M_SORRY, M_SORT, M_STR, M_UNKNOWN_CONST,
+};
+use crate::arena::pins::max_nat_size;
+
+/// Conversion flags.  ST: both sides are members of one type (possibly only where the enclosing
+/// claim is not vacuous).  UP: the verdict upgrades to an unconditional equation.  TY: both are types.
+pub const ST: u8 = 1;
+pub const UP: u8 = 2;
+pub const TY: u8 = 4;
+pub const TYF: u8 = 7;
+
+#[inline]
+fn inv(m: &[u32]) -> CheckError {
+    CheckError::Invalid(code_points(m))
+}
+
+impl Nm {
+    // ------------------------------------------------------------ inference on nodes
+    #[inline]
+    pub fn is_pi_like(&self, v: u32) -> bool {
+        let t = self.tag(v);
+        t == V_PI || t == V_LAMTY
+    }
+    pub fn ensure_sort(&mut self, t: u32) -> R<u32> {
+        let w = if self.tag(t) == V_SORT { t } else { self.whnf(t)? };
+        if self.tag(w) == V_SORT {
+            Ok(self.vals[w as usize].a)
+        } else {
+            Err(inv(&M_SORT))
+        }
+    }
+    pub fn ensure_pi(&mut self, t: u32) -> R<u32> {
+        if self.is_pi_like(t) {
+            return Ok(t);
+        }
+        let w = self.whnf(t)?;
+        if self.is_pi_like(w) {
+            Ok(w)
+        } else {
+            Err(inv(&M_FN))
+        }
+    }
+    pub fn pi_dom(&mut self, w: u32) -> R<u32> {
+        let m = self.vm[w as usize].wcc;
+        if m != 0 {
+            return Ok(m);
+        }
+        let v = self.vals[w as usize];
+        let d = self.eval(self.nd[v.a as usize].a, v.b)?;
+        self.vm[w as usize].wcc = d;
+        Ok(d)
+    }
+    pub fn pi_cod(&mut self, w: u32, x: u32) -> R<u32> {
+        let v = self.vals[w as usize];
+        let body = self.nd[v.a as usize].b;
+        if v.tag == V_PI {
+            let f2 = self.open(body, v.b, x)?;
+            return self.eval(body, f2);
+        }
+        // the type of a lambda: its body's type at the canonical variable, instantiated
+        let d = self.pi_dom(w)?;
+        let xc = self.fresh(v.vd, d);
+        let mut t = self.vm[w as usize].w;
+        if t == 0 {
+            let f2 = self.open(body, v.b, xc)?;
+            t = self.infer(body, f2, false)?;
+            self.vm[w as usize].w = t;
+        }
+        if x == xc || x == 0 {
+            return Ok(t);
+        }
+        self.subst(t, xc, x)
+    }
+    fn nat_type(&mut self) -> R<u32> {
+        if !self.fe().nat_lit {
+            return Err(inv(&M_NAT));
+        }
+        let c = self.p.nat;
+        Ok(self.mk_const(c, 0))
+    }
+    fn str_type(&mut self) -> R<u32> {
+        if self.str_lit_stored()? && self.str_table_ok()? {
+            let c = self.p.string;
+            Ok(self.mk_const(c, 0))
+        } else {
+            Err(CheckError::NotImplemented(code_points(&M_STR)))
+        }
+    }
+    fn bytes_type(&mut self) -> R<u32> {
+        if self.byte_lit_stored()? && self.byte_table_ok()? {
+            let c = self.p.byte_array;
+            Ok(self.mk_const(c, 0))
+        } else {
+            Err(CheckError::NotImplemented(code_points(&M_BYTES)))
+        }
+    }
+    fn big_type(&mut self, i: u32) -> R<u32> {
+        if !self.fe().nat_lit {
+            return Err(inv(&M_NAT));
+        }
+        if nat::size_bytes_gt(&self.nats[i as usize], max_nat_size(self.st())) {
+            return Err(inv(&M_NAT_NUMERAL_TOO_BIG));
+        }
+        self.nat_type()
+    }
+    pub fn const_type(&mut self, c: u32, ls: u32) -> R<u32> {
+        if self.kind(c)? == K_NONE {
+            return Err(if c == self.p.sorry_ax {
+                CheckError::NotImplemented(code_points(&M_SORRY))
+            } else {
+                inv(&M_UNKNOWN_CONST)
+            });
+        }
+        let (nlps, lps, ty) = {
+            let ci = &self.cinfo[c as usize];
+            (ci.nlps, ci.lps, ci.ty)
+        };
+        if self.ll_len(ls) != nlps {
+            return Err(inv(&M_LEVELS));
+        }
+        let inst = self.inst_mk(lps, ls);
+        let fr = self.fr_root(inst);
+        self.eval(ty, fr)
+    }
+    fn is_eager_node(&self, a: u32) -> bool {
+        let n = self.nd[a as usize];
+        if n.tag != N_APP {
+            return false;
+        }
+        let f = self.nd[n.a as usize];
+        if f.tag != N_APP {
+            return false;
+        }
+        let h = self.nd[f.a as usize];
+        h.tag == N_CONST && h.a == self.p.eager_reduce
+    }
+
+    /// The type of node `n` under `env`; `full` also checks every subterm.
+    pub fn infer(&mut self, n: u32, env: u32, full: bool) -> R<u32> {
+        let nd = self.nd[n as usize];
+        match nd.tag {
+            N_BVAR => {
+                let v = self.fr_lookup(env, nd.a);
+                if v == 0 {
+                    return Err(internal("nm: loose bound variable (infer)"));
+                }
+                self.infer_val(v)
+            }
+            N_SORT => {
+                let l = self.linst(nd.a, self.fw[env as usize]);
+                let s = self.lv_succ(l);
+                Ok(self.intern(V_SORT, s, 0, 0))
+            }
+            N_CONST => {
+                let ls = self.lsinst(nd.b, self.fw[env as usize]);
+                self.const_type(nd.a, ls)
+            }
+            N_NAT => self.nat_type(),
+            N_BIG => self.big_type(nd.a),
+            N_STR => self.str_type(),
+            N_BYTES => self.bytes_type(),
+            _ => {
+                let f = self.fr_make(env, self.nmask[n as usize], nd.flags & NF_LP != 0, 0, 0)?;
+                let key = ((f as u64) << 32) | n as u64;
+                let r = self.tyt.get(key);
+                if r != 0 && (r & 1 == 1 || !full) {
+                    self.c.ty_hit += 1;
+                    return Ok(r >> 1);
+                }
+                self.c.ty_miss += 1;
+                let t = match nd.tag {
+                    N_APP => self.infer_app(n, f, full)?,
+                    N_LAM => {
+                        if full {
+                            let dt = self.infer(nd.a, f, true)?;
+                            self.ensure_sort(dt)?;
+                            let d = self.eval(nd.a, f)?;
+                            let x = self.fresh(self.fr_vd(f), d);
+                            let f2 = self.open(nd.b, f, x)?;
+                            self.c.binders += 1;
+                            self.infer(nd.b, f2, true)?;
+                        }
+                        self.intern(V_LAMTY, n, f, 0)
+                    }
+                    N_PI => {
+                        let dt = self.infer(nd.a, f, full)?;
+                        let u1 = self.ensure_sort(dt)?;
+                        let d = self.eval(nd.a, f)?;
+                        let x = self.fresh(self.fr_vd(f), d);
+                        let f2 = self.open(nd.b, f, x)?;
+                        self.c.binders += 1;
+                        let bt = self.infer(nd.b, f2, full)?;
+                        let u2 = self.ensure_sort(bt)?;
+                        let l = self.lv_mk(L_IMAX, u1, u2);
+                        self.intern(V_SORT, l, 0, 0)
+                    }
+                    N_LET => {
+                        if full {
+                            let tt = self.infer(nd.a, f, true)?;
+                            self.ensure_sort(tt)?;
+                            let vt = self.infer(nd.b, f, true)?;
+                            let ty = self.eval(nd.a, f)?;
+                            if !self.conv_ty(vt, ty)? {
+                                return Err(inv(&M_LET_VALUE));
+                            }
+                        }
+                        let vv = self.eval(nd.b, f)?;
+                        let f2 = self.open(nd.c, f, vv)?;
+                        self.infer(nd.c, f2, full)?
+                    }
+                    N_PROJ => {
+                        let tp = self.infer(nd.b, f, full)?;
+                        let subj = self.eval(nd.b, f)?;
+                        self.infer_proj(nd.a, nd.c, tp, subj)?
+                    }
+                    _ => return Err(internal("nm: bad node (infer)")),
+                };
+                self.tyt.put(key, (t << 1) | full as u32);
+                Ok(t)
+            }
+        }
+    }
+
+    fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
+        let mut args: Vec<u32> = Vec::new();
+        let mut h = n;
+        while self.nd[h as usize].tag == N_APP {
+            args.push(self.nd[h as usize].b);
+            h = self.nd[h as usize].a;
+        }
+        let mut ft = self.infer(h, f, full)?;
+        for &a in args.iter().rev() {
+            let w = self.ensure_pi(ft)?;
+            if full {
+                let ta = self.infer(a, f, true)?;
+                let d = self.pi_dom(w)?;
+                if ta != d {
+                    let saved = self.eager;
+                    if self.is_eager_node(a) {
+                        self.eager = true;
+                    }
+                    let r = self.conv_ty(ta, d);
+                    self.eager = saved;
+                    if !r? {
+                        return Err(inv(&M_APP_MISMATCH));
+                    }
+                }
+            }
+            let wv = self.vals[w as usize];
+            let body = self.nd[wv.a as usize].b;
+            let va = if self.nmask[body as usize] & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
+            ft = self.pi_cod(w, va)?;
+        }
+        Ok(ft)
+    }
+
+    /// The `.proj` clause: `tp` is the subject's type.
+    pub fn infer_proj(&mut self, sn: u32, i: u32, tp: u32, subj: u32) -> R<u32> {
+        let te = self.whnf(tp)?;
+        let h = self.head_of(te);
+        let hv = self.vals[h as usize];
+        if hv.tag != V_CONST {
+            return Err(inv(&M_INVALID_PROJ));
+        }
+        let t = hv.a;
+        let na = self.nargs(te);
+        let has_table = self.tbl(t)?;
+        let has_entry = has_table && (i as usize) < self.cinfo[t as usize].tbl.as_ref().unwrap().bodies.len();
+        if !has_entry {
+            let tn = NIdx::of_word(self.cinfo[t as usize].name);
+            let snn = NIdx::of_word(self.cinfo[sn as usize].name);
+            return Err(proj_miss_error(self.pers(), self.fe(), has_table, &tn, &snn, i as u64, na as u64));
+        }
+        let (np, tlps, body) = {
+            let tb = self.cinfo[t as usize].tbl.as_ref().unwrap();
+            (tb.np, tb.lps, tb.bodies[i as usize])
+        };
+        if t != sn {
+            return Err(inv(&M_OTHER_STRUCT));
+        }
+        if na != np {
+            return Err(inv(&M_PARAMS));
+        }
+        if self.ll_len(hv.b) != self.ll_len(tlps) {
+            return Err(CheckError::NotImplemented(code_points(&M_NOENTRY)));
+        }
+        self.check_proj_guard(h, t, hv.b, i)?;
+        let mut vs = self.args_of(te);
+        vs.push(subj);
+        let inst = self.inst_mk(tlps, hv.b);
+        let fr = self.fr_build(inst, &vs, self.nmask[body as usize], self.lp(body))?;
+        self.eval(body, fr)
+    }
+
+    fn check_proj_guard(&mut self, hval: u32, t: u32, us: u32, idx: u32) -> R<()> {
+        let key = ((hval as u64) << 32) | (idx as u64 + 1);
+        if self.guard_ok.get(key) != 0 {
+            return Ok(());
+        }
+        if self.kind(t)? != K_IND {
+            return Err(inv(&M_PROP));
+        }
+        let rs = self.cinfo[t as usize].res_sort;
+        let gs: Option<u32> = if rs != NONE32 {
+            if self.lv_is_zero(rs) {
+                Some(0)
+            } else {
+                None
+            }
+        } else {
+            match self.former_sort_walk(t, us)? {
+                Some(s) => {
+                    if self.zeroness(s).is_none() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
+                None => return Err(inv(&M_PROJ_NO_SORT)),
+            }
+        };
+        if let Some(gs) = gs {
+            let (ctor, np) = {
+                let tb = self.cinfo[t as usize].tbl.as_ref().unwrap();
+                (tb.ctor, tb.np)
+            };
+            if self.kind(ctor)? == K_NONE {
+                return Err(inv(&M_PROP));
+            }
+            let (clps, cty) = {
+                let ci = &self.cinfo[ctor as usize];
+                (ci.lps, ci.ty)
+            };
+            let inst = self.inst_mk(clps, us);
+            let fr = self.fr_root(inst);
+            let mut ct = self.eval(cty, fr)?;
+            for _ in 0..np {
+                if self.tag(ct) != V_PI {
+                    return Err(inv(&M_PROP));
+                }
+                let d = self.pi_dom(ct)?;
+                let x = self.fresh(self.vd(ct), d);
+                ct = self.pi_cod(ct, x)?;
+            }
+            let mut rows: Vec<u32> = Vec::new();
+            let mut k = idx;
+            loop {
+                if self.tag(ct) != V_PI {
+                    return Err(inv(&M_PROP));
+                }
+                let d = self.pi_dom(ct)?;
+                if k == 0 {
+                    rows.push(d);
+                    break;
+                }
+                let v = self.vals[ct as usize];
+                let body = self.nd[v.a as usize].b;
+                if self.nmask[body as usize] & 1 != 0 {
+                    rows.push(d);
+                }
+                let x = self.fresh(self.vd(ct), d);
+                ct = self.pi_cod(ct, x)?;
+                k -= 1;
+            }
+            for d in rows {
+                let td = self.infer_val(d)?;
+                let w = self.whnf(td)?;
+                if self.tag(w) != V_SORT {
+                    return Err(inv(&M_SORT));
+                }
+                let u = self.vals[w as usize].a;
+                if !self.zero_where_zero(gs, u) {
+                    return Err(inv(&M_PROP));
+                }
+            }
+        }
+        self.guard_ok.put(key, 1);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ inference on values
+    /// The type of a value (infer-only grade; the value's origin was checked).
+    pub fn infer_val(&mut self, v: u32) -> R<u32> {
+        let m = self.vm[v as usize].ty;
+        if m != 0 {
+            self.c.tyv_hit += 1;
+            return Ok(m);
+        }
+        self.c.tyv_miss += 1;
+        let x = self.vals[v as usize];
+        let t = match x.tag {
+            V_SORT => {
+                let s = self.lv_succ(x.a);
+                self.intern(V_SORT, s, 0, 0)
+            }
+            V_NAT => self.nat_type()?,
+            V_BIG => self.big_type(x.a)?,
+            V_STR => self.str_type()?,
+            V_BYTES => self.bytes_type()?,
+            V_CONST => self.const_type(x.a, x.b)?,
+            V_VAR => x.b,
+            V_LAM => self.intern(V_LAMTY, x.a, x.b, 0),
+            V_PI | V_THUNK => self.infer(x.a, x.b, false)?,
+            V_LAMTY => {
+                let d = self.pi_dom(v)?;
+                let dt = self.infer_val(d)?;
+                let u1 = self.ensure_sort(dt)?;
+                let xv = self.fresh(x.vd, d);
+                let c = self.pi_cod(v, xv)?;
+                let ct = self.infer_val(c)?;
+                let u2 = self.ensure_sort(ct)?;
+                let l = self.lv_mk(L_IMAX, u1, u2);
+                self.intern(V_SORT, l, 0, 0)
+            }
+            V_APP => {
+                let ft = self.infer_val(x.a)?;
+                let w = self.ensure_pi(ft)?;
+                self.pi_cod(w, x.b)?
+            }
+            V_PROJ => {
+                let tp = self.infer_val(x.b)?;
+                self.infer_proj(x.a, x.head, tp, x.b)?
+            }
+            _ => return Err(internal("nm: bad value (infer)")),
+        };
+        self.vm[v as usize].ty = t;
+        Ok(t)
+    }
+
+    /// Full-grade typing of a value (the iota certificates).
+    pub fn infer_val_full(&mut self, v: u32) -> R<u32> {
+        let x = self.vals[v as usize];
+        if x.flags & VF_FULL != 0 {
+            return self.infer_val(v);
+        }
+        let t = match x.tag {
+            V_THUNK | V_PI => self.infer(x.a, x.b, true)?,
+            V_LAM => {
+                self.infer(x.a, x.b, true)?;
+                self.intern(V_LAMTY, x.a, x.b, 0)
+            }
+            V_APP => {
+                let ft = self.infer_val_full(x.a)?;
+                let w = self.ensure_pi(ft)?;
+                let ta = self.infer_val_full(x.b)?;
+                let d = self.pi_dom(w)?;
+                if !self.conv_ty(ta, d)? {
+                    return Err(inv(&M_APP_MISMATCH));
+                }
+                self.pi_cod(w, x.b)?
+            }
+            V_PROJ => {
+                self.infer_val_full(x.b)?;
+                self.infer_val(v)?
+            }
+            _ => self.infer_val(v)?,
+        };
+        self.vals[v as usize].flags |= VF_FULL;
+        Ok(t)
+    }
+
+    /// Stored-data reader: 1 = certainly a proof, 2 = certainly not, 0 = unknown.
+    pub fn fast_class(&mut self, v: u32) -> R<u8> {
+        let x = self.vals[v as usize];
+        let c = x.flags & VF_CLASS;
+        if c != 0 {
+            return Ok(c);
+        }
+        let r = match x.tag {
+            V_SORT | V_PI | V_LAMTY | V_NAT | V_BIG | V_STR | V_BYTES => 2,
+            V_CONST | V_APP if self.sw_pifast => {
+                let h = self.vals[self.head_of(v) as usize];
+                if h.tag != V_CONST {
+                    0
+                } else {
+                    let k = self.kind(h.a)?;
+                    let na = self.nargs(v);
+                    let ci = &self.cinfo[h.a as usize];
+                    if ci.nlps != self.ll_len(h.b) {
+                        0
+                    } else if k == K_THM && na <= ci.pi_arity {
+                        1
+                    } else if ci.res_sort != NONE32 && na == ci.pi_arity {
+                        2
+                    } else {
+                        0
+                    }
+                }
+            }
+            _ => 0,
+        };
+        if r != 0 {
+            self.vals[v as usize].flags |= r;
+        }
+        Ok(r)
+    }
+    pub fn is_prop_type(&mut self, t: u32) -> R<bool> {
+        let tt = self.infer_val(t)?;
+        let w = self.whnf(tt)?;
+        if self.tag(w) != V_SORT {
+            return Ok(false);
+        }
+        let l = self.vals[w as usize].a;
+        Ok(self.lv_eq(l, 0))
+    }
+    pub fn is_proof(&mut self, v: u32) -> R<bool> {
+        match self.fast_class(v)? {
+            1 => return Ok(true),
+            2 => return Ok(false),
+            _ => {}
+        }
+        self.c.is_proof_slow += 1;
+        let t = self.infer_val(v)?;
+        let r = self.is_prop_type(t)?;
+        self.vals[v as usize].flags |= if r { 1 } else { 2 };
+        Ok(r)
+    }
+    pub fn proof_irrel(&mut self, a: u32, b: u32) -> R<bool> {
+        if !self.is_proof(a)? {
+            return Ok(false);
+        }
+        let ta = self.infer_val(a)?;
+        let tb = self.infer_val(b)?;
+        self.conv_ty(ta, tb)
+    }
+
+    // ------------------------------------------------------------ conversion
+    #[inline]
+    pub fn conv(&mut self, a: u32, b: u32) -> R<bool> {
+        self.conv_t(a, b, 0)
+    }
+    #[inline]
+    pub fn conv_ty(&mut self, a: u32, b: u32) -> R<bool> {
+        self.conv_t(a, b, TYF)
+    }
+    #[inline]
+    fn uf_eq(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.sw_uf == 0 {
+            return false;
+        }
+        self.find(a) == self.find(b)
+    }
+
+    pub fn conv_t(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        self.c.conv_calls += 1;
+        if self.sw_uf != 0 && self.find(a) == self.find(b) {
+            self.c.conv_uf += 1;
+            return Ok(true);
+        }
+        let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
+        let p = self.pos.get(key);
+        if p == 2 || (p == 1 && fl & ST != 0) {
+            self.c.conv_pos += 1;
+            return Ok(true);
+        }
+        if self.sw_neg && !self.eager {
+            let n = self.neg.get(key);
+            if n == 1 || (n == 2 && fl & ST == 0) {
+                self.c.conv_neg += 1;
+                return Ok(false);
+            }
+        }
+        if self.sw_trace > 0 {
+            eprintln!("NMT{:w$}conv fl={} {}  =?=  {}", "", fl, self.show(a, self.sw_trace), self.show(b, self.sw_trace), w = self.tdepth);
+            self.tdepth += 1;
+        }
+        let r = self.conv_main(a, b, fl);
+        if self.sw_trace > 0 {
+            self.tdepth -= 1;
+            eprintln!("NMT{:w$}-> {:?}", "", r.as_ref().ok(), w = self.tdepth);
+        }
+        let r = r?;
+        if r {
+            self.c.conv_true += 1;
+            if p != 2 {
+                self.pos.put(key, if fl & ST != 0 && p != 2 { 1 } else { 2 });
+            }
+            let closed = self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0;
+            if fl & UP != 0 {
+                if closed {
+                    self.c.pos_up_closed += 1;
+                } else {
+                    self.c.pos_up_open += 1;
+                }
+            } else {
+                self.c.pos_noup += 1;
+            }
+            if self.sw_uf == 2 || (self.sw_uf == 1 && fl & UP != 0 && closed) {
+                self.union(a, b);
+            }
+        } else {
+            self.c.conv_false += 1;
+            if !self.eager {
+                self.neg.put(key, if fl & ST != 0 { 1 } else { 2 });
+            }
+        }
+        Ok(r)
+    }
+
+    /// Same code under frames whose entries are convertible.
+    fn same_closure(&mut self, a: u32, b: u32) -> R<bool> {
+        let x = self.vals[a as usize];
+        let y = self.vals[b as usize];
+        if x.tag != y.tag || x.a != y.a {
+            return Ok(false);
+        }
+        if !(x.tag == V_THUNK || x.tag == V_LAM || x.tag == V_PI || x.tag == V_LAMTY) {
+            return Ok(false);
+        }
+        let (fa, fb) = (x.b as usize, y.b as usize);
+        if self.fw[fa] != self.fw[fb]
+            || self.fw[fa + 2] != self.fw[fb + 2]
+            || self.fw[fa + 3] != self.fw[fb + 3]
+            || self.fw[fa + 4] != self.fw[fb + 4]
+            || self.fw[fa + 5] != self.fw[fb + 5]
+        {
+            return Ok(false);
+        }
+        let n = self.fw[fa + 5] as usize;
+        let mut pend: Vec<(u32, u32)> = Vec::new();
+        for k in 0..n {
+            let (p, q) = (self.fw[fa + FH + k], self.fw[fb + FH + k]);
+            if !self.uf_eq(p, q) {
+                if !self.sw_same {
+                    return Ok(false);
+                }
+                pend.push((p, q));
+            }
+        }
+        if pend.is_empty() {
+            return Ok(true);
+        }
+        self.c.same_try += 1;
+        for (p, q) in pend {
+            if !self.conv_t(p, q, 0)? {
+                return Ok(false);
+            }
+        }
+        self.c.same_ok += 1;
+        Ok(true)
+    }
+
+    fn conv_main(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        if self.same_closure(a, b)? {
+            self.c.conv_quick += 1;
+            return Ok(true);
+        }
+        // proof irrelevance, on the unreduced sides (types are never proofs)
+        if fl & TY == 0 && self.is_proof(a)? {
+            if self.sw_pi1 {
+                return Ok(true);
+            }
+            let ta = self.infer_val(a)?;
+            let tb = self.infer_val(b)?;
+            return self.conv_ty(ta, tb);
+        }
+        let a1 = self.whnf_core(a, true)?;
+        let b1 = self.whnf_core(b, true)?;
+        if (a1 != a || b1 != b) && self.uf_eq(a1, b1) {
+            self.c.conv_quick += 1;
+            return Ok(true);
+        }
+        self.lazy_delta(a1, b1, fl)
+    }
+
+    #[inline]
+    fn is_lit_tag(t: u8) -> bool {
+        t == V_NAT || t == V_BIG
+    }
+    fn nat_zero_like(&self, v: u32) -> bool {
+        let x = &self.vals[v as usize];
+        (x.tag == V_NAT && x.a == 0) || (x.tag == V_CONST && x.a == self.p.nat_zero && x.b == 0)
+    }
+    fn nat_pred_of(&mut self, v: u32) -> Option<u32> {
+        let x = self.vals[v as usize];
+        match x.tag {
+            V_NAT if x.a > 0 => Some(self.intern(V_NAT, x.a - 1, 0, 0)),
+            V_BIG => {
+                let n = nat::pred(&self.nats[x.a as usize]);
+                Some(self.mk_nat(n))
+            }
+            V_APP if x.nargs == 1 => {
+                let h = self.vals[x.head as usize];
+                if h.tag == V_CONST && h.a == self.p.nat_succ && h.b == 0 {
+                    Some(x.b)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn arg_flags(&mut self, a: u32, fl: u8) -> R<u8> {
+        let h = self.vals[self.head_of(a) as usize];
+        let st = match h.tag {
+            V_VAR => true,
+            V_CONST => self.kind(h.a)? != K_REC,
+            _ => false,
+        };
+        if !st {
+            return Ok(0);
+        }
+        let mut r = ST;
+        if fl & UP != 0 && (fl & TY != 0 || self.fast_class(a)? == 2) {
+            r |= UP;
+        }
+        Ok(r)
+    }
+    /// Pairwise comparison of two spines' arguments (same count).
+    fn args_conv(&mut self, a: u32, b: u32, fl: u8, rev: bool) -> R<bool> {
+        let xs = self.args_of(a);
+        let ys = self.args_of(b);
+        if xs.len() != ys.len() {
+            return Ok(false);
+        }
+        let af = self.arg_flags(a, fl)?;
+        let n = xs.len();
+        for k in 0..n {
+            let i = if rev { n - 1 - k } else { k };
+            if xs[i] != ys[i] && !self.conv_t(xs[i], ys[i], af)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The stuck side of a one-sided delta step: a String literal against `String.ofList _`
+    /// expands; a projection-headed term gets the full whnf-core.
+    fn one_sided(&mut self, s: u32, u: u32) -> R<Option<u32>> {
+        let xs = self.vals[s as usize];
+        if xs.tag == V_STR {
+            let xu = self.vals[u as usize];
+            let p = self.p.clone();
+            if xu.tag == V_APP
+                && xu.nargs == 1
+                && self.fe().str_lit
+                && self.str_table_ok()?
+                && self.kind(p.string_of_list)? == K_DEFN
+                && self.kind(p.char_of_nat)? == K_DEFN
+                && self.kind(p.char_)? != K_NONE
+            {
+                let h = self.vals[xu.head as usize];
+                if h.tag == V_CONST && h.a == self.p.string_of_list && h.b == 0 {
+                    return Ok(Some(self.str_lit_of_list(xs.a)?));
+                }
+            }
+            return Ok(None);
+        }
+        if self.tag(self.head_of(s)) == V_PROJ {
+            let s2 = self.whnf_core(s, false)?;
+            if s2 != s {
+                return Ok(Some(s2));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lazy_delta(&mut self, mut a: u32, mut b: u32, fl: u8) -> R<bool> {
+        loop {
+            self.c.conv_lazy_steps += 1;
+            let (ta, tb) = (self.tag(a), self.tag(b));
+            if ta == V_SORT && tb == V_SORT {
+                let (x, y) = (self.vals[a as usize].a, self.vals[b as usize].a);
+                return Ok(self.lv_eq(x, y));
+            }
+            if self.is_pi_like(a) && self.is_pi_like(b) {
+                return self.conv_pi(a, b);
+            }
+            if ta == V_LAM && tb == V_LAM {
+                return self.conv_lam(a, b, fl);
+            }
+            if (Self::is_lit_tag(ta) && Self::is_lit_tag(tb)) || (ta == V_STR && tb == V_STR) || (ta == V_BYTES && tb == V_BYTES) {
+                return Ok(false);
+            }
+            // Nat offsets
+            if self.fe().nat_lit && (Self::is_lit_tag(ta) || Self::is_lit_tag(tb)) {
+                if self.nat_zero_like(a) && self.nat_zero_like(b) {
+                    return Ok(true);
+                }
+                if let Some(pa) = self.nat_pred_of(a) {
+                    if let Some(pb) = self.nat_pred_of(b) {
+                        return self.conv_t(pa, pb, 0);
+                    }
+                }
+            }
+            if self.eager || (self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0) {
+                if let Some(a2) = self.reduce_nat(a)? {
+                    a = self.whnf_core(a2, true)?;
+                    if self.uf_eq(a, b) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if let Some(b2) = self.reduce_nat(b)? {
+                    b = self.whnf_core(b2, true)?;
+                    if self.uf_eq(a, b) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+            }
+            let ua = self.unfoldable(a)?;
+            let ub = self.unfoldable(b)?;
+            match (ua, ub) {
+                (None, None) => break,
+                (Some(_), None) => {
+                    if let Some(b2) = self.one_sided(b, a)? {
+                        b = b2;
+                    } else {
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                    }
+                }
+                (None, Some(_)) => {
+                    if let Some(a2) = self.one_sided(a, b)? {
+                        a = a2;
+                    } else {
+                        let x = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(x, true)?;
+                    }
+                }
+                (Some((ra, reg, ca)), Some((rb, _, cb))) => {
+                    if ra > rb {
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                    } else if ra < rb {
+                        let x = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(x, true)?;
+                    } else {
+                        if ca == cb && reg && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
+                            let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
+                            if self.spf.get(key) == 0 {
+                                self.c.conv_spine += 1;
+                                let (la, lb) = (self.vals[self.head_of(a) as usize].b, self.vals[self.head_of(b) as usize].b);
+                                if self.lvs_eq(la, lb) && self.args_conv(a, b, fl, true)? {
+                                    self.c.conv_spine_ok += 1;
+                                    return Ok(true);
+                                }
+                                self.spf.put(key, 1);
+                            }
+                        }
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                        let y = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(y, true)?;
+                    }
+                }
+            }
+            if self.uf_eq(a, b) {
+                return Ok(true);
+            }
+        }
+        self.c.conv_stuck += 1;
+        let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
+        if xa.tag == V_CONST && xb.tag == V_CONST && xa.a == xb.a && self.lvs_eq(xa.b, xb.b) {
+            return Ok(true);
+        }
+        if xa.tag == V_PROJ && xb.tag == V_PROJ && xa.head == xb.head && xa.a == xb.a && self.conv_t(xa.b, xb.b, 0)? {
+            return Ok(true);
+        }
+        let a2 = self.whnf_core(a, false)?;
+        let b2 = self.whnf_core(b, false)?;
+        if a2 != a || b2 != b {
+            return self.conv_t(a2, b2, fl);
+        }
+        if xa.tag == V_APP && xb.tag == V_APP && xa.nargs == xb.nargs {
+            let (ha, hb) = (xa.head, xb.head);
+            let hok = if ha == hb {
+                true
+            } else {
+                let (va, vb) = (self.vals[ha as usize], self.vals[hb as usize]);
+                if va.tag == V_CONST && vb.tag == V_CONST {
+                    va.a == vb.a && self.lvs_eq(va.b, vb.b)
+                } else if va.tag == V_PROJ && vb.tag == V_PROJ {
+                    self.conv_t(ha, hb, 0)?
+                } else {
+                    false
+                }
+            };
+            if hok && self.args_conv(a, b, fl, false)? {
+                return Ok(true);
+            }
+        }
+        // eta
+        if xa.tag == V_LAM && xb.tag != V_LAM {
+            if self.try_eta(a, b, fl)? {
+                return Ok(true);
+            }
+        } else if xb.tag == V_LAM && xa.tag != V_LAM {
+            if self.try_eta(b, a, fl)? {
+                return Ok(true);
+            }
+        }
+        if self.try_receta(a, b, fl)? || self.try_receta(b, a, fl)? {
+            return Ok(true);
+        }
+        // structure eta
+        if self.try_seta(a, b)? || self.try_seta(b, a)? {
+            self.c.conv_seta += 1;
+            return Ok(true);
+        }
+        if fl & TY == 0 && self.try_unit(a, b)? {
+            self.c.conv_unit += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn conv_pi(&mut self, a: u32, b: u32) -> R<bool> {
+        let da = self.pi_dom(a)?;
+        let db = self.pi_dom(b)?;
+        if !self.conv_t(da, db, TYF)? {
+            return Ok(false);
+        }
+        self.c.binders += 1;
+        let x = self.fresh(self.vd(a).max(self.vd(b)), db);
+        let ca = self.pi_cod(a, x)?;
+        let cb = self.pi_cod(b, x)?;
+        self.conv_t(ca, cb, TYF)
+    }
+
+    fn conv_lam(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
+        let (na, nb) = (self.nd[xa.a as usize], self.nd[xb.a as usize]);
+        let da = self.eval(na.a, xa.b)?;
+        let db = self.eval(nb.a, xb.b)?;
+        if !self.conv_t(da, db, TYF)? {
+            return Ok(false);
+        }
+        self.c.binders += 1;
+        let x = self.fresh(xa.vd.max(xb.vd), db);
+        let fa = self.open(na.b, xa.b, x)?;
+        let fb = self.open(nb.b, xb.b, x)?;
+        let mut bf = fl & (ST | UP);
+        if self.sw_lamty != 0 && (fl & ST == 0 || self.sw_lamty == 2) {
+            self.c.lam_infer += 1;
+            let ta = self.infer(na.b, fa, false)?;
+            let tb = self.infer(nb.b, fb, false)?;
+            if !self.conv_ty(ta, tb)? {
+                return Ok(false);
+            }
+            bf = ST | UP;
+        } else if fl & ST != 0 {
+            self.c.lam_typed += 1;
+        }
+        let ba = self.eval(na.b, fa)?;
+        let bb = self.eval(nb.b, fb)?;
+        self.conv_t(ba, bb, bf)
+    }
+
+    /// `lam` is a lambda, `o` a weak-head normal non-lambda.
+    fn try_eta(&mut self, lam: u32, o: u32, fl: u8) -> R<bool> {
+        let xl = self.vals[lam as usize];
+        let nl = self.nd[xl.a as usize];
+        let ot = self.tag(o);
+        if !(ot == V_APP || ot == V_CONST || ot == V_VAR || ot == V_PROJ) {
+            return Ok(false);
+        }
+        self.c.conv_eta += 1;
+        let d = self.eval(nl.a, xl.b)?;
+        let x = self.fresh(xl.vd.max(self.vd(o)), d);
+        let f2 = self.open(nl.b, xl.b, x)?;
+        let mut bf = fl & (ST | UP);
+        if fl & ST == 0 || self.sw_lamty == 2 {
+            let to = self.infer_val(o)?;
+            let w = self.whnf(to)?;
+            if !self.is_pi_like(w) {
+                return Ok(false);
+            }
+            if self.sw_lamty != 0 {
+                self.c.eta_infer += 1;
+                let dw = self.pi_dom(w)?;
+                if !self.conv_ty(d, dw)? {
+                    return Ok(false);
+                }
+                let tb = self.infer(nl.b, f2, false)?;
+                let tc = self.pi_cod(w, x)?;
+                if !self.conv_ty(tb, tc)? {
+                    return Ok(false);
+                }
+                bf = ST | UP;
+            }
+        } else {
+            self.c.eta_typed += 1;
+        }
+        let body = self.eval(nl.b, f2)?;
+        let ox = self.intern(V_APP, o, x, 0);
+        self.conv_t(body, ox, bf)
+    }
+
+    /// Structure eta (`structEtaCert`): `a` is a constructor application of an eta family.
+    fn try_seta(&mut self, a: u32, b: u32) -> R<bool> {
+        let xa = self.vals[a as usize];
+        let h = self.vals[self.head_of(a) as usize];
+        if h.tag != V_CONST || self.kind(h.a)? != K_CTOR {
+            return Ok(false);
+        }
+        let (cnp, cnf, ind) = {
+            let ci = &self.cinfo[h.a as usize];
+            (ci.cnp, ci.cnf, ci.induct)
+        };
+        if self.kind(ind)? != K_IND || !self.cinfo[ind as usize].eta {
+            return Ok(false);
+        }
+        let na = self.nargs(a);
+        if na == cnp + cnf {
+            let tb = self.infer_val(b)?;
+            let wtb = self.whnf(tb)?;
+            return self.seta_with(a, b, wtb);
+        }
+        if na > cnp + cnf || self.tag(b) == V_LAM {
+            return Ok(false);
+        }
+        let mut ta = self.infer_val(a)?;
+        let tb = self.infer_val(b)?;
+        if !self.conv_ty(tb, ta)? {
+            return Ok(false);
+        }
+        let (mut a, mut b) = (a, b);
+        for _ in 0..(cnp + cnf - na) {
+            if self.tag(ta) != V_PI {
+                return Ok(false);
+            }
+            let d = self.pi_dom(ta)?;
+            let x = self.fresh(self.vd(a).max(self.vd(b)).max(self.vd(ta)), d);
+            a = self.intern(V_APP, a, x, 0);
+            b = self.apply(b, x)?;
+            ta = self.pi_cod(ta, x)?;
+        }
+        let tb = self.infer_val(b)?;
+        let wtb = self.whnf(tb)?;
+        self.seta_with(a, b, wtb)
+    }
+    fn seta_with(&mut self, a: u32, b: u32, wtb: u32) -> R<bool> {
+        let h = self.vals[self.head_of(a) as usize];
+        let th = self.vals[self.head_of(wtb) as usize];
+        if th.tag != V_CONST || self.kind(th.a)? != K_IND || !self.tbl(th.a)? {
+            return Ok(false);
+        }
+        let t = th.a;
+        let (tc, np, nf) = {
+            let tb = self.cinfo[t as usize].tbl.as_ref().unwrap();
+            (tb.ctor, tb.np, tb.nf)
+        };
+        let (teta, tnlps, tlps) = {
+            let ci = &self.cinfo[t as usize];
+            (ci.eta, ci.nlps, ci.lps)
+        };
+        if !teta || tc != h.a || self.nargs(wtb) != np || self.ll_len(th.b) != tnlps || self.cinfo[h.a as usize].lps != tlps {
+            return Ok(false);
+        }
+        if !self.lvs_eq(h.b, th.b) {
+            return Ok(false);
+        }
+        let sargs = self.args_of(a);
+        let targs = self.args_of(wtb);
+        if sargs.len() != (np + nf) as usize {
+            return Ok(false);
+        }
+        for k in 0..np as usize {
+            if !self.conv_t(sargs[k], targs[k], ST)? {
+                return Ok(false);
+            }
+        }
+        for j in 0..nf {
+            let pj = self.intern(V_PROJ, t, b, j);
+            if !self.conv_t(sargs[(np + j) as usize], pj, ST)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `is_unit_like`: a Pi into a unit-like type, or an eta family all of whose fields are
+    /// propositions or unit-like.
+    fn unit_like(&mut self, t: u32, fuel: u32) -> R<bool> {
+        if fuel == 0 {
+            return Ok(false);
+        }
+        let w = self.whnf(t)?;
+        if self.is_pi_like(w) {
+            let d = self.pi_dom(w)?;
+            let x = self.fresh(self.vd(w), d);
+            let c = self.pi_cod(w, x)?;
+            return self.unit_like(c, fuel - 1);
+        }
+        let th = self.vals[self.head_of(w) as usize];
+        if th.tag != V_CONST || self.kind(th.a)? != K_IND {
+            return Ok(false);
+        }
+        let s = th.a;
+        if !self.cinfo[s as usize].eta || self.ll_len(th.b) != self.cinfo[s as usize].nlps || !self.tbl(s)? {
+            return Ok(false);
+        }
+        let (tc, np, nf) = {
+            let tb = self.cinfo[s as usize].tbl.as_ref().unwrap();
+            (tb.ctor, tb.np, tb.nf)
+        };
+        if self.nargs(w) != np || self.kind(tc)? != K_CTOR {
+            return Ok(false);
+        }
+        let (clps, cty) = {
+            let ci = &self.cinfo[tc as usize];
+            (ci.lps, ci.ty)
+        };
+        let inst = self.inst_mk(clps, th.b);
+        let fr = self.fr_root(inst);
+        let mut tele = self.eval(cty, fr)?;
+        let targs = self.args_of(w);
+        for &p in targs.iter() {
+            if self.tag(tele) != V_PI {
+                return Ok(false);
+            }
+            tele = self.pi_cod(tele, p)?;
+        }
+        for _ in 0..nf {
+            if self.tag(tele) != V_PI {
+                return Ok(false);
+            }
+            let d = self.pi_dom(tele)?;
+            if !(self.is_prop_type(d)? || self.unit_like(d, fuel - 1)?) {
+                return Ok(false);
+            }
+            let x = self.fresh(self.vd(tele), d);
+            tele = self.pi_cod(tele, x)?;
+        }
+        Ok(true)
+    }
+
+    fn try_unit(&mut self, a: u32, b: u32) -> R<bool> {
+        let ta = self.infer_val(a)?;
+        let wta = self.whnf(ta)?;
+        if self.is_pi_like(wta) && self.tag(a) == V_LAM {
+            return Ok(false);
+        }
+        if !self.unit_like(wta, 64)? {
+            return Ok(false);
+        }
+        let tb = self.infer_val(b)?;
+        let wtb = self.whnf(tb)?;
+        if self.is_pi_like(wtb) && self.tag(b) == V_LAM {
+            return Ok(false);
+        }
+        self.conv_ty(wta, wtb)
+    }
+
+    /// Recursor eta (`recEtaCert`): `b` is a partially applied recursor (K, or major over an eta family).
+    fn try_receta(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        if self.tag(a) == V_LAM {
+            return Ok(false);
+        }
+        let h = self.vals[self.head_of(b) as usize];
+        if h.tag != V_CONST || self.kind(h.a)? != K_REC {
+            return Ok(false);
+        }
+        let (mi, isk, nrules) = {
+            let ci = &self.cinfo[h.a as usize];
+            (ci.mi, ci.isk, ci.rules.len())
+        };
+        let nb = self.nargs(b);
+        if nb > mi {
+            return Ok(false);
+        }
+        if !isk {
+            if nrules != 1 {
+                return Ok(false);
+            }
+            let c = self.cinfo[h.a as usize].rules[0].ctor;
+            if self.kind(c)? != K_CTOR {
+                return Ok(false);
+            }
+            let t = self.cinfo[c as usize].induct;
+            if self.kind(t)? != K_IND || !self.cinfo[t as usize].eta {
+                return Ok(false);
+            }
+        }
+        let k = mi + 1 - nb;
+        let mut f = b;
+        let mut tf = self.infer_val(b)?;
+        let mut g = a;
+        let mut tg = if fl & ST == 0 { self.infer_val(a)? } else { 0 };
+        for _ in 0..k {
+            let w = self.whnf(tf)?;
+            if !self.is_pi_like(w) {
+                return Ok(false);
+            }
+            let d = self.pi_dom(w)?;
+            let x = self.fresh(self.vd(a).max(self.vd(f)).max(self.vd(w)), d);
+            f = self.intern(V_APP, f, x, 0);
+            tf = self.pi_cod(w, x)?;
+            if fl & ST == 0 {
+                let wg = self.whnf(tg)?;
+                if !self.is_pi_like(wg) {
+                    return Ok(false);
+                }
+                let dg = self.pi_dom(wg)?;
+                if !self.conv_ty(dg, d)? {
+                    return Ok(false);
+                }
+                tg = self.pi_cod(wg, x)?;
+            }
+            g = self.apply(g, x)?;
+        }
+        let e = match self.iota(f)? {
+            Some(e) => e,
+            None => return Ok(false),
+        };
+        if self.sw_iota {
+            let te = self.infer_val_full(e)?;
+            if !self.conv_ty(te, tf)? {
+                return Ok(false);
+            }
+        }
+        if fl & ST == 0 && !self.conv_ty(tg, tf)? {
+            return Ok(false);
+        }
+        self.conv_t(g, e, ST | (fl & UP))
+    }
+}

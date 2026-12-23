@@ -4782,9 +4782,13 @@ pub fn check_defn_val(
 ) -> Result<IConstantInfo, CheckError> {
     match value_guards(pers, st, fe, cv, value) {
         Err(e) => Err(e),
-        Ok(()) => match infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, value) {
+        Ok(()) => match (match crate::nm::hook::check_value(pers, st, fe, cv, value, false) {
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) => Ok(None),
+            None => infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, value).map(Some),
+        }) {
             Err(e) => Err(e),
-            Ok(vtype) => match is_def_eq_core(pers, st, mode, fe, CHECK_FUEL, 0, &vtype, &cv.ty) {
+            Ok(vt) => match (match &vt { None => Ok(true), Some(vtype) => is_def_eq_core(pers, st, mode, fe, CHECK_FUEL, 0, vtype, &cv.ty) }) {
                 Err(e) => Err(e),
                 Ok(ok) => {
                     if ok {
@@ -4817,6 +4821,12 @@ pub fn check_thm_val(
     cv: &IConstantVal,
     value: &EIdx,
 ) -> Result<IConstantInfo, CheckError> {
+    if let Some(r) = crate::nm::hook::thm_is_prop(pers, st, fe, cv) {
+        return match r {
+            Err(e) => Err(e),
+            Ok(()) => check_thm_val_witness(pers, st, mode, fe, cv, value),
+        };
+    }
     match infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, &cv.ty) {
         Err(e) => Err(e),
         Ok(stype) => match ensure_sort_core(pers, st, mode, fe, CHECK_FUEL, 0, &stype) {
@@ -4853,9 +4863,13 @@ pub fn check_thm_val_witness(
 ) -> Result<IConstantInfo, CheckError> {
     match value_guards(pers, st, fe, cv, value) {
         Err(e) => Err(e),
-        Ok(()) => match infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, value) {
+        Ok(()) => match (match crate::nm::hook::check_value(pers, st, fe, cv, value, true) {
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) => Ok(None),
+            None => infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, value).map(Some),
+        }) {
             Err(e) => Err(e),
-            Ok(vtype) => match is_def_eq_core(pers, st, mode, fe, CHECK_FUEL, 0, &vtype, &cv.ty) {
+            Ok(vt) => match (match &vt { None => Ok(true), Some(vtype) => is_def_eq_core(pers, st, mode, fe, CHECK_FUEL, 0, vtype, &cv.ty) }) {
                 Err(e) => Err(e),
                 Ok(ok) => {
                     if ok {

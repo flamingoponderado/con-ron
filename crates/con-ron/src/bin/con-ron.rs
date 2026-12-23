@@ -132,6 +132,7 @@ fn usage_error(msg: &str) -> u8 {
 /// here.  The worker map is joined inside the driver, so nothing is left
 /// running.
 fn exit_after_verdict(code: u8) -> ! {
+    con_ron_core::nm::hook::report();
     let code = con_ron::std_io::flush_stdout_stderr(code);
     std::process::exit(code as i32)
 }

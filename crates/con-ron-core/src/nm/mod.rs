@@ -1,0 +1,1880 @@
+//! nm: UNVERIFIED prototype of an environment-machine kernel core.
+//! Data layer: tables, levels, nodes (immutable term store), constants,
+//! frames (trimmed hash-consed environments), values, eval.
+#![allow(dead_code, unused_variables, unused_mut, static_mut_refs)]
+
+use std::collections::HashMap;
+
+use crate::arena::env::{ifenv_find, ifenv_find_table, IConstantInfo, IConstantVal, IFEnv, IRecRuleFire};
+use crate::arena::handle::*;
+use crate::arena::monad::AState;
+use crate::arena::store::{ENodeView, LNodeView, PersTier};
+use crate::kernel::core_types::{code_points, CheckError};
+use crate::kernel::env::ReducibilityHint;
+use crate::kernel::expr::Literal;
+use crate::kernel::level as klevel;
+use crate::kernel::name as kname;
+use crate::ron::nat::{self, Nat};
+
+pub mod red;
+pub mod tc;
+pub mod hook;
+
+pub type R<T> = Result<T, CheckError>;
+
+pub fn internal(s: &str) -> CheckError {
+    CheckError::Internal(s.chars().map(|c| c as u32).collect())
+}
+
+// ---------------------------------------------------------------- hashing
+#[inline(always)]
+pub fn h3(a: u64, b: u64, c: u64) -> u64 {
+    let mut h = a.wrapping_mul(0x9E3779B97F4A7C15);
+    h = (h ^ (h >> 32)).wrapping_add(b).wrapping_mul(0xC2B2AE3D27D4EB4F);
+    h = (h ^ (h >> 29)).wrapping_add(c).wrapping_mul(0x165667B19E3779F9);
+    h ^ (h >> 32)
+}
+
+/// Open-addressing table u64 -> u32 (0 = absent; keys are never 0).
+pub struct Tab64 {
+    pub s: Vec<(u64, u32)>,
+    pub bits: u32,
+    pub n: usize,
+    pub init_bits: u32,
+}
+impl Tab64 {
+    pub fn new(bits: u32) -> Tab64 {
+        Tab64 { s: vec![(0, 0); 1usize << bits], bits, n: 0, init_bits: bits }
+    }
+    #[inline(always)]
+    fn idx(&self, k: u64) -> usize {
+        (k.wrapping_mul(0x9E3779B97F4A7C15) >> (64 - self.bits)) as usize
+    }
+    #[inline]
+    pub fn get(&self, k: u64) -> u32 {
+        let m = self.s.len() - 1;
+        let mut i = self.idx(k);
+        loop {
+            let (kk, v) = unsafe { *self.s.get_unchecked(i) };
+            if kk == k {
+                return v;
+            }
+            if kk == 0 {
+                return 0;
+            }
+            i = (i + 1) & m;
+        }
+    }
+    #[inline]
+    pub fn put(&mut self, k: u64, v: u32) {
+        if (self.n + 1) * 2 > self.s.len() {
+            self.grow();
+        }
+        let m = self.s.len() - 1;
+        let mut i = self.idx(k);
+        loop {
+            let kk = self.s[i].0;
+            if kk == k {
+                self.s[i].1 = v;
+                return;
+            }
+            if kk == 0 {
+                self.s[i] = (k, v);
+                self.n += 1;
+                return;
+            }
+            i = (i + 1) & m;
+        }
+    }
+    fn grow(&mut self) {
+        let old = std::mem::replace(&mut self.s, vec![(0, 0); 2usize << self.bits]);
+        self.bits += 1;
+        let m = self.s.len() - 1;
+        for (k, v) in old {
+            if k != 0 {
+                let mut i = self.idx(k);
+                while self.s[i].0 != 0 {
+                    i = (i + 1) & m;
+                }
+                self.s[i] = (k, v);
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        if self.bits > self.init_bits {
+            self.bits = self.init_bits;
+            self.s = vec![(0, 0); 1usize << self.bits];
+        } else {
+            for x in self.s.iter_mut() {
+                *x = (0, 0);
+            }
+        }
+        self.n = 0;
+    }
+    pub fn bytes(&self) -> usize {
+        self.s.len() * 16
+    }
+}
+
+/// Intern table: slot = (hash32 << 32) | id ; id != 0.  Growth re-places by the stored hash.
+pub struct ITab {
+    pub s: Vec<u64>,
+    pub bits: u32,
+    pub n: usize,
+    pub init_bits: u32,
+}
+impl ITab {
+    pub fn new(bits: u32) -> ITab {
+        ITab { s: vec![0; 1usize << bits], bits, n: 0, init_bits: bits }
+    }
+    #[inline]
+    pub fn reserve1(&mut self) {
+        if (self.n + 1) * 2 > self.s.len() {
+            let old = std::mem::replace(&mut self.s, vec![0; 2usize << self.bits]);
+            self.bits += 1;
+            let m = self.s.len() - 1;
+            for x in old {
+                if x != 0 {
+                    let mut i = ((x >> 32) as u32 >> (32 - self.bits)) as usize;
+                    while self.s[i] != 0 {
+                        i = (i + 1) & m;
+                    }
+                    self.s[i] = x;
+                }
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        if self.bits > self.init_bits {
+            self.bits = self.init_bits;
+            self.s = vec![0; 1usize << self.bits];
+        } else {
+            for x in self.s.iter_mut() {
+                *x = 0;
+            }
+        }
+        self.n = 0;
+    }
+    pub fn bytes(&self) -> usize {
+        self.s.len() * 8
+    }
+}
+
+// ---------------------------------------------------------------- levels
+pub const L_ZERO: u8 = 0;
+pub const L_SUCC: u8 = 1;
+pub const L_MAX: u8 = 2;
+pub const L_IMAX: u8 = 3;
+pub const L_PARAM: u8 = 4;
+pub const LF_PARAM: u8 = 1;
+pub const LF_ZERO: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct Lv {
+    pub tag: u8,
+    pub flags: u8,
+    pub a: u32,
+    pub b: u32,
+}
+
+// ---------------------------------------------------------------- nodes
+pub const N_BVAR: u8 = 1;
+pub const N_SORT: u8 = 2;
+pub const N_CONST: u8 = 3;
+pub const N_APP: u8 = 4;
+pub const N_LAM: u8 = 5;
+pub const N_PI: u8 = 6;
+pub const N_LET: u8 = 7;
+pub const N_NAT: u8 = 8;
+pub const N_BIG: u8 = 9;
+pub const N_STR: u8 = 10;
+pub const N_BYTES: u8 = 11;
+pub const N_PROJ: u8 = 12;
+pub const NF_LP: u8 = 1;
+
+/// 16 bytes.  BVar: a=index.  Sort: a=level.  Const: a=cid, b=level list.  App: a=f, b=arg.
+/// Lam/Pi: a=domain, b=body.  Let: a=type, b=value, c=body.  Proj: a=struct cid, b=subject, c=field.
+/// Nat: a=value (<2^32).  Big: a=bignum index.  Str/Bytes: a=blob index.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Node {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub tag: u8,
+    pub flags: u8,
+    pub rng: u16,
+}
+
+pub const OVF: u64 = 1u64 << 63;
+pub const LOW63: u64 = !OVF;
+
+// ---------------------------------------------------------------- values
+pub const V_DUMMY: u8 = 0;
+pub const V_SORT: u8 = 1; // a=level
+pub const V_NAT: u8 = 2; // a=value
+pub const V_BIG: u8 = 3; // a=bignum
+pub const V_STR: u8 = 4; // a=blob
+pub const V_BYTES: u8 = 5; // a=blob
+pub const V_CONST: u8 = 6; // a=cid, b=level list
+pub const V_VAR: u8 = 7; // a=level, b=type value
+pub const V_LAM: u8 = 8; // a=node, b=frame
+pub const V_PI: u8 = 9; // a=node, b=frame
+pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
+pub const V_APP: u8 = 11; // a=fn, b=arg ; head, nargs
+pub const V_PROJ: u8 = 12; // a=struct cid, b=subject ; head=field index
+pub const V_THUNK: u8 = 13; // a=node (App/Let), b=frame : unevaluated
+
+pub const VF_CLASS: u8 = 3; // 0 unknown, 1 proof, 2 not a proof
+pub const VF_FULL: u8 = 4; // full-grade inference done
+pub const VF_NOIOTA: u8 = 8;
+
+/// 24 bytes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Val {
+    pub a: u32,
+    pub b: u32,
+    pub head: u32,
+    pub vd: u32, // 1 + max variable level inside, 0 = closed
+    pub unf: u32, // V_CONST: evaluated definition body (0 = not yet)
+    pub tag: u8,
+    pub flags: u8,
+    pub nargs: u16,
+}
+/// 16 bytes.  wcc: cheap whnf-core result (for Pi-like values: cached domain).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct VMemo {
+    pub wcc: u32,
+    pub w: u32,
+    pub ty: u32,
+    pub uf: u32,
+}
+
+// frame header words
+pub const FH: usize = 6; // inst, vd, mask lo, mask hi, ntail, n
+
+// ---------------------------------------------------------------- constants
+pub const K_NONE: u8 = 0;
+pub const K_AX: u8 = 1;
+pub const K_DEFN: u8 = 2;
+pub const K_THM: u8 = 3;
+pub const K_IND: u8 = 4;
+pub const K_CTOR: u8 = 5;
+pub const K_REC: u8 = 6;
+
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub ctor: u32,
+    pub nfields: u32,
+    pub body: u32, // rhs under rP+nfields lambdas (0: malformed)
+    pub fire: u8,  // 0 plain, 1 nested, 2 levels
+    pub lvls: u32, // level list (nested / levels)
+    pub pin_off: u32,
+    pub pin_len: u32,
+}
+
+pub struct Tbl {
+    pub ctor: u32,
+    pub np: u32,
+    pub nf: u32,
+    pub lps: u32,
+    pub bodies: Vec<u32>,
+}
+
+pub struct CInfo {
+    pub name: u32,
+    pub kind: u8,
+    pub ty: u32,
+    pub val: u32,
+    pub lps: u32,
+    pub nlps: u32,
+    pub rank: u64,    // opaque 0, regular h -> h+1, abbrev MAX
+    pub regular: bool,
+    pub eta: bool,
+    pub never_zero: bool,
+    pub nparams: u32,
+    pub nidx: u32,
+    pub ctors: Vec<u32>,
+    pub cnp: u32,
+    pub cnf: u32,
+    pub induct: u32,
+    pub mi: u32,
+    pub rp: u32,
+    pub isk: bool,
+    pub rules: Vec<Rule>,
+    pub tbl: Option<Box<Tbl>>,
+    pub pi_arity: u32,
+    pub res_sort: u32, // level of the sort the stored type's Pi telescope ends in; NONE32 if none
+    pub pd_state: u8,  // prop datum: 0 not computed, 1 none, 2 some(pd_level)
+    pub pd_level: u32,
+}
+pub const NONE32: u32 = u32::MAX;
+
+#[derive(Default, Clone)]
+pub struct Pins {
+    pub nat: u32,
+    pub nat_zero: u32,
+    pub nat_succ: u32,
+    pub ops: [u32; 14],
+    pub bool_true: u32,
+    pub bool_false: u32,
+    pub string: u32,
+    pub string_of_byte_array: u32,
+    pub string_of_list: u32,
+    pub byte_array: u32,
+    pub byte_array_mk: u32,
+    pub array: u32,
+    pub array_mk: u32,
+    pub uint8: u32,
+    pub uint8_of_nat: u32,
+    pub list: u32,
+    pub list_nil: u32,
+    pub list_cons: u32,
+    pub char_: u32,
+    pub char_of_nat: u32,
+    pub byte_array_size: u32,
+    pub byte_array_get: u32,
+    pub eager_reduce: u32,
+    pub sorry_ax: u32,
+}
+
+#[derive(Default)]
+pub struct Cnt {
+    pub decls: u64,
+    pub flushes: u64,
+    pub nodes: u64,
+    pub eval_calls: u64,
+    pub eval_hit: u64,
+    pub eval_miss: u64,
+    pub ty_hit: u64,
+    pub ty_miss: u64,
+    pub tyv_hit: u64,
+    pub tyv_miss: u64,
+    pub fr_calls: u64,
+    pub fr_same: u64,
+    pub fr_new: u64,
+    pub fr_found: u64,
+    pub vals_new: u64,
+    pub vals_found: u64,
+    pub beta: u64,
+    pub beta_skip: u64,
+    pub zeta: u64,
+    pub delta: u64,
+    pub iota: u64,
+    pub iota_k: u64,
+    pub iota_eta: u64,
+    pub iota_cert: u64,
+    pub proj: u64,
+    pub natop: u64,
+    pub whnf_calls: u64,
+    pub whnf_hit: u64,
+    pub wcc_calls: u64,
+    pub wcc_hit: u64,
+    pub conv_calls: u64,
+    pub conv_id: u64,
+    pub conv_uf: u64,
+    pub conv_neg: u64,
+    pub conv_quick: u64,
+    pub conv_ctor: u64,
+    pub conv_pi_fast: u64,
+    pub conv_pi_slow: u64,
+    pub conv_pi_true: u64,
+    pub conv_lazy_steps: u64,
+    pub conv_spine: u64,
+    pub conv_spine_ok: u64,
+    pub conv_stuck: u64,
+    pub conv_eta: u64,
+    pub conv_seta: u64,
+    pub conv_unit: u64,
+    pub conv_true: u64,
+    pub conv_false: u64,
+    pub lam_ty_checks: u64,
+    pub binders: u64,
+    pub unions: u64,
+    pub is_proof_slow: u64,
+    pub lv_eq_slow: u64,
+    pub peak_vals: u64,
+    pub peak_fw: u64,
+    pub peak_ev: u64,
+    pub peak_ty: u64,
+    pub sum_vals: u64,
+    pub sum_fw: u64,
+    pub xchk: u64,
+    pub substs: u64,
+    pub subst_nodes: u64,
+    pub same_try: u64,
+    pub same_ok: u64,
+    pub pos_up_closed: u64,
+    pub pos_up_open: u64,
+    pub pos_noup: u64,
+    pub conv_pos: u64,
+    pub lam_typed: u64,
+    pub lam_infer: u64,
+    pub eta_typed: u64,
+    pub eta_infer: u64,
+    pub force: u64,
+    pub xchk_bad: u64,
+}
+
+pub struct Nm {
+    // switches
+    pub on: bool,
+    pub sw_lamty: u8,
+    pub sw_iota: bool,
+    pub sw_pifast: bool,
+    pub sw_uf: u8,
+    pub sw_pi1: bool,
+    pub sw_kty: bool,
+    pub pos: Tab64,
+    pub fc: Vec<u32>,
+    pub far_tab: Tab64,
+    pub sw_same: bool,
+    pub sw_trace: u32,
+    pub tdepth: usize,
+    pub dbg_max: usize,
+    pub spf: Tab64,
+    pub sw_retain: bool,
+    pub sw_trim: bool,
+    pub sw_neg: bool,
+    pub sw_stats: bool,
+    pub sw_xchk: bool,
+    pub sw_check: bool,
+    pub flush_limit: usize,
+    // con-ron context (valid during a call)
+    pub pers: *const PersTier,
+    pub st: *mut AState,
+    pub fe: *const IFEnv,
+    pub pins_ok: bool,
+    pub p: Pins,
+    // levels (persistent)
+    pub lv: Vec<Lv>,
+    pub lv_map: HashMap<(u8, u32, u32), u32>,
+    pub lv_tree: Vec<Option<klevel::Level>>,
+    pub lv_conv: HashMap<u32, u32>,
+    pub ll: Vec<u32>,
+    pub ll_idx: Vec<(u32, u32, bool)>,
+    pub ll_map: HashMap<Vec<u32>, u32>,
+    pub ls_conv: HashMap<u32, u32>,
+    pub insts: Vec<(u32, u32)>,
+    pub inst_map: HashMap<(u32, u32), u32>,
+    pub linst_memo: Tab64,
+    pub lsinst_memo: Tab64,
+    pub lveq_memo: HashMap<(u32, u32), bool>,
+    // literals (persistent)
+    pub nats: Vec<Nat>,
+    pub nat_map: HashMap<Vec<u64>, u32>,
+    pub blobs: Vec<Vec<u32>>, // code points (Str) or bytes (Bytes), one u32 each
+    pub blob_map: HashMap<(bool, Vec<u32>), u32>,
+    // nodes (persistent)
+    pub nd: Vec<Node>,
+    pub nmask: Vec<u64>,
+    pub amap: Vec<u32>,
+    pub emap: Vec<Vec<u32>>,
+    // constants (persistent)
+    pub cinfo: Vec<CInfo>,
+    pub cmap: HashMap<u32, u32>,
+    pub pin_pool: Vec<u32>,
+    pub nat_stored: bool,
+    // flushable region
+    pub vals: Vec<Val>,
+    pub vm: Vec<VMemo>,
+    pub vt: ITab,
+    pub fw: Vec<u32>,
+    pub ft: ITab,
+    pub ev: Tab64,
+    pub tyt: Tab64,
+    pub neg: Tab64,
+    pub guard_ok: Tab64,
+    pub fbuf: Vec<u32>,
+    pub eager: bool,
+    pub c: Cnt,
+}
+
+pub static mut NM: *mut Nm = std::ptr::null_mut();
+
+pub fn nm() -> &'static mut Nm {
+    unsafe {
+        if NM.is_null() {
+            NM = Box::into_raw(Box::new(Nm::new()));
+        }
+        &mut *NM
+    }
+}
+
+fn envb(name: &str, d: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => v != "0",
+        Err(_) => d,
+    }
+}
+
+impl Nm {
+    pub fn new() -> Nm {
+        let flush_limit = std::env::var("NM_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2_000_000);
+        let mut m = Nm {
+            on: envb("NM", true),
+            sw_lamty: std::env::var("NM_LAMTY").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
+            sw_iota: envb("NM_IOTA", true),
+            sw_pifast: envb("NM_PIFAST", true),
+            sw_uf: std::env::var("NM_UF").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
+            sw_pi1: envb("NM_PI1", false),
+            sw_kty: envb("NM_KTY", true),
+            pos: Tab64::new(12),
+            fc: Vec::new(),
+            far_tab: Tab64::new(10),
+            sw_same: envb("NM_SAMENODE", true),
+            sw_trace: std::env::var("NM_TRACE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+            tdepth: 0,
+            dbg_max: std::env::var("NM_MAXVALS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX),
+            spf: Tab64::new(10),
+            sw_retain: envb("NM_RETAIN", true),
+            sw_trim: envb("NM_TRIM", true),
+            sw_neg: envb("NM_NEG", true),
+            sw_stats: envb("NM_STATS", false),
+            sw_xchk: envb("NM_XCHK", false),
+            sw_check: envb("NM_CHECK", false),
+            flush_limit,
+            pers: std::ptr::null(),
+            st: std::ptr::null_mut(),
+            fe: std::ptr::null(),
+            pins_ok: false,
+            p: Pins::default(),
+            lv: Vec::new(),
+            lv_map: HashMap::new(),
+            lv_tree: Vec::new(),
+            lv_conv: HashMap::new(),
+            ll: Vec::new(),
+            ll_idx: Vec::new(),
+            ll_map: HashMap::new(),
+            ls_conv: HashMap::new(),
+            insts: vec![(0, 0)],
+            inst_map: HashMap::new(),
+            linst_memo: Tab64::new(12),
+            lsinst_memo: Tab64::new(12),
+            lveq_memo: HashMap::new(),
+            nats: Vec::new(),
+            nat_map: HashMap::new(),
+            blobs: Vec::new(),
+            blob_map: HashMap::new(),
+            nd: vec![Node { a: 0, b: 0, c: 0, tag: 0, flags: 0, rng: 0 }],
+            nmask: vec![0],
+            amap: Vec::new(),
+            emap: (0..16).map(|_| Vec::new()).collect(),
+            cinfo: Vec::new(),
+            cmap: HashMap::new(),
+            pin_pool: Vec::new(),
+            nat_stored: false,
+            vals: Vec::new(),
+            vm: Vec::new(),
+            vt: ITab::new(16),
+            fw: Vec::new(),
+            ft: ITab::new(16),
+            ev: Tab64::new(16),
+            tyt: Tab64::new(16),
+            neg: Tab64::new(12),
+            guard_ok: Tab64::new(8),
+            fbuf: Vec::new(),
+            eager: false,
+            c: Cnt::default(),
+        };
+        // level 0 = zero, list 0 = empty
+        m.lv.push(Lv { tag: L_ZERO, flags: LF_ZERO, a: 0, b: 0 });
+        m.lv_tree.push(None);
+        m.lv_map.insert((L_ZERO, 0, 0), 0);
+        m.ll_idx.push((0, 0, false));
+        m.ll_map.insert(Vec::new(), 0);
+        m.reset_region();
+        m
+    }
+
+    fn reset_region(&mut self) {
+        self.vals.clear();
+        self.vals.push(Val { a: 0, b: 0, head: 0, vd: 0, unf: 0, tag: V_DUMMY, flags: 0, nargs: 0 });
+        self.vm.clear();
+        self.vm.push(VMemo::default());
+        self.vt.clear();
+        self.fw.clear();
+        self.fw.resize(8, 0);
+        self.ft.clear();
+        self.ev.clear();
+        self.tyt.clear();
+        self.neg.clear();
+        self.pos.clear();
+        self.fc.clear();
+        self.fc.resize(5, 0);
+        self.far_tab.clear();
+        self.spf.clear();
+        self.guard_ok.clear();
+    }
+
+    pub fn note_peaks(&mut self) {
+        let c = &mut self.c;
+        c.peak_vals = c.peak_vals.max(self.vals.len() as u64);
+        c.peak_fw = c.peak_fw.max(self.fw.len() as u64);
+        c.peak_ev = c.peak_ev.max(self.ev.n as u64);
+        c.peak_ty = c.peak_ty.max(self.tyt.n as u64);
+    }
+
+    pub fn flush(&mut self) {
+        self.note_peaks();
+        self.c.flushes += 1;
+        self.c.sum_vals += self.vals.len() as u64;
+        self.c.sum_fw += self.fw.len() as u64;
+        self.reset_region();
+    }
+
+    #[inline(always)]
+    pub fn pers(&self) -> &'static PersTier {
+        unsafe { &*self.pers }
+    }
+    #[inline(always)]
+    pub fn st(&self) -> &'static mut AState {
+        unsafe { &mut *self.st }
+    }
+    #[inline(always)]
+    pub fn fe(&self) -> &'static IFEnv {
+        unsafe { &*self.fe }
+    }
+
+    // ------------------------------------------------------------ levels
+    pub fn lv_mk(&mut self, tag: u8, a: u32, b: u32) -> u32 {
+        if let Some(&i) = self.lv_map.get(&(tag, a, b)) {
+            return i;
+        }
+        let (fa, fb) = if tag == L_PARAM { (0, 0) } else { (self.lv[a as usize].flags, self.lv[b as usize].flags) };
+        let flags = match tag {
+            L_SUCC => fa & LF_PARAM,
+            L_MAX => ((fa | fb) & LF_PARAM) | (fa & fb & LF_ZERO),
+            L_IMAX => ((fa | fb) & LF_PARAM) | (fb & LF_ZERO),
+            L_PARAM => LF_PARAM,
+            _ => LF_ZERO,
+        };
+        let i = self.lv.len() as u32;
+        self.lv.push(Lv { tag, flags, a, b });
+        self.lv_tree.push(None);
+        self.lv_map.insert((tag, a, b), i);
+        i
+    }
+    pub fn lv_succ(&mut self, a: u32) -> u32 {
+        self.lv_mk(L_SUCC, a, 0)
+    }
+    #[inline]
+    pub fn lv_is_zero(&self, l: u32) -> bool {
+        self.lv[l as usize].flags & LF_ZERO != 0
+    }
+    pub fn lv_never_zero(&self, l: u32) -> bool {
+        let x = self.lv[l as usize];
+        match x.tag {
+            L_SUCC => true,
+            L_MAX => self.lv_never_zero(x.a) || self.lv_never_zero(x.b),
+            L_IMAX => self.lv_never_zero(x.b),
+            _ => false,
+        }
+    }
+    /// zeronessOf: None = never; Some(ps) = zero iff all of ps are.
+    pub fn zeroness(&self, l: u32) -> Option<Vec<u32>> {
+        let x = self.lv[l as usize];
+        match x.tag {
+            L_ZERO => Some(Vec::new()),
+            L_SUCC => None,
+            L_PARAM => Some(vec![x.a]),
+            L_MAX => match (self.zeroness(x.a), self.zeroness(x.b)) {
+                (Some(mut p), Some(q)) => {
+                    for y in q {
+                        if !p.contains(&y) {
+                            p.push(y)
+                        }
+                    }
+                    Some(p)
+                }
+                _ => None,
+            },
+            _ => self.zeroness(x.b),
+        }
+    }
+    pub fn zero_where_zero(&self, s: u32, u: u32) -> bool {
+        match self.zeroness(s) {
+            None => true,
+            Some(ps) => match self.zeroness(u) {
+                None => false,
+                Some(qs) => qs.iter().all(|q| ps.contains(q)),
+            },
+        }
+    }
+    pub fn lv_tree_of(&mut self, l: u32) -> klevel::Level {
+        if let Some(t) = &self.lv_tree[l as usize] {
+            return klevel::dup(t);
+        }
+        let x = self.lv[l as usize];
+        let t = match x.tag {
+            L_ZERO => klevel::zero(),
+            L_SUCC => klevel::succ(self.lv_tree_of(x.a)),
+            L_MAX => {
+                let a = self.lv_tree_of(x.a);
+                let b = self.lv_tree_of(x.b);
+                klevel::max(a, b)
+            }
+            L_IMAX => {
+                let a = self.lv_tree_of(x.a);
+                let b = self.lv_tree_of(x.b);
+                klevel::imax(a, b)
+            }
+            _ => klevel::param(kname::mk_num(kname::anonymous(), x.a as u64)),
+        };
+        self.lv_tree[l as usize] = Some(klevel::dup(&t));
+        t
+    }
+    pub fn lv_eq(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let k = if a < b { (a, b) } else { (b, a) };
+        if let Some(&r) = self.lveq_memo.get(&k) {
+            return r;
+        }
+        self.c.lv_eq_slow += 1;
+        let ta = self.lv_tree_of(a);
+        let tb = self.lv_tree_of(b);
+        let r = klevel::is_equiv(&ta, &tb);
+        self.lveq_memo.insert(k, r);
+        r
+    }
+    pub fn ll_mk(&mut self, xs: &[u32], has_param: bool) -> u32 {
+        if let Some(&i) = self.ll_map.get(xs) {
+            return i;
+        }
+        let i = self.ll_idx.len() as u32;
+        let off = self.ll.len() as u32;
+        self.ll.extend_from_slice(xs);
+        self.ll_idx.push((off, xs.len() as u32, has_param));
+        self.ll_map.insert(xs.to_vec(), i);
+        i
+    }
+    pub fn ll_levels(&mut self, xs: &[u32]) -> u32 {
+        let hp = xs.iter().any(|&l| self.lv[l as usize].flags & LF_PARAM != 0);
+        self.ll_mk(xs, hp)
+    }
+    #[inline]
+    pub fn ll_len(&self, l: u32) -> u32 {
+        self.ll_idx[l as usize].1
+    }
+    #[inline]
+    pub fn ll_get(&self, l: u32, i: u32) -> u32 {
+        self.ll[(self.ll_idx[l as usize].0 + i) as usize]
+    }
+    pub fn ll_vec(&self, l: u32) -> Vec<u32> {
+        let (o, n, _) = self.ll_idx[l as usize];
+        self.ll[o as usize..(o + n) as usize].to_vec()
+    }
+    pub fn lvs_eq(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let n = self.ll_len(a);
+        if n != self.ll_len(b) {
+            return false;
+        }
+        for i in 0..n {
+            let (x, y) = (self.ll_get(a, i), self.ll_get(b, i));
+            if !self.lv_eq(x, y) {
+                return false;
+            }
+        }
+        true
+    }
+    /// instance = (parameter-name list, level list); 0 = identity.
+    pub fn inst_mk(&mut self, lps: u32, us: u32) -> u32 {
+        if self.ll_len(lps) == 0 {
+            return 0;
+        }
+        if let Some(&i) = self.inst_map.get(&(lps, us)) {
+            return i;
+        }
+        let i = self.insts.len() as u32;
+        self.insts.push((lps, us));
+        self.inst_map.insert((lps, us), i);
+        i
+    }
+    pub fn linst(&mut self, l: u32, inst: u32) -> u32 {
+        if inst == 0 || self.lv[l as usize].flags & LF_PARAM == 0 {
+            return l;
+        }
+        let key = ((inst as u64) << 32) | (l as u64 + 1);
+        let r = self.linst_memo.get(key);
+        if r != 0 {
+            return r - 1;
+        }
+        let x = self.lv[l as usize];
+        let r = match x.tag {
+            L_PARAM => {
+                let (lps, us) = self.insts[inst as usize];
+                let n = self.ll_len(lps);
+                let mut r = l;
+                for i in 0..n {
+                    if self.ll_get(lps, i) == x.a {
+                        r = if i < self.ll_len(us) { self.ll_get(us, i) } else { l };
+                        break;
+                    }
+                }
+                r
+            }
+            L_SUCC => {
+                let a = self.linst(x.a, inst);
+                self.lv_mk(L_SUCC, a, 0)
+            }
+            t => {
+                let a = self.linst(x.a, inst);
+                let b = self.linst(x.b, inst);
+                self.lv_mk(t, a, b)
+            }
+        };
+        self.linst_memo.put(key, r + 1);
+        r
+    }
+    pub fn lsinst(&mut self, ls: u32, inst: u32) -> u32 {
+        if inst == 0 || !self.ll_idx[ls as usize].2 {
+            return ls;
+        }
+        let key = ((inst as u64) << 32) | (ls as u64 + 1);
+        let r = self.lsinst_memo.get(key);
+        if r != 0 {
+            return r - 1;
+        }
+        let xs = self.ll_vec(ls);
+        let ys: Vec<u32> = xs.iter().map(|&l| self.linst(l, inst)).collect();
+        let r = self.ll_levels(&ys);
+        self.lsinst_memo.put(key, r + 1);
+        r
+    }
+
+    // ------------------------------------------------------------ literals
+    pub fn big_mk(&mut self, n: Nat) -> u32 {
+        if let Some(&i) = self.nat_map.get(&n.limbs) {
+            return i;
+        }
+        let i = self.nats.len() as u32;
+        self.nat_map.insert(n.limbs.clone(), i);
+        self.nats.push(n);
+        i
+    }
+    pub fn blob_mk(&mut self, bytes: bool, xs: Vec<u32>) -> u32 {
+        let k = (bytes, xs);
+        if let Some(&i) = self.blob_map.get(&k) {
+            return i;
+        }
+        let i = self.blobs.len() as u32;
+        self.blobs.push(k.1.clone());
+        self.blob_map.insert(k, i);
+        i
+    }
+
+    // ------------------------------------------------------------ nodes
+    fn conv_level(&mut self, l: &LIdx) -> R<u32> {
+        let pers = l.is_persistent();
+        if pers {
+            if let Some(&r) = self.lv_conv.get(&l.word) {
+                return Ok(r);
+            }
+        }
+        let v = match self.st().store.ls().view(self.pers(), l) {
+            Some(v) => v,
+            None => return Err(internal("nm: dangling level")),
+        };
+        let r = match v {
+            LNodeView::Zero => 0,
+            LNodeView::Succ(a) => {
+                let a = self.conv_level(&a)?;
+                self.lv_mk(L_SUCC, a, 0)
+            }
+            LNodeView::Max(a, b) => {
+                let a = self.conv_level(&a)?;
+                let b = self.conv_level(&b)?;
+                self.lv_mk(L_MAX, a, b)
+            }
+            LNodeView::Imax(a, b) => {
+                let a = self.conv_level(&a)?;
+                let b = self.conv_level(&b)?;
+                self.lv_mk(L_IMAX, a, b)
+            }
+            LNodeView::Param(n) => self.lv_mk(L_PARAM, n.word, 0),
+        };
+        if pers {
+            self.lv_conv.insert(l.word, r);
+        }
+        Ok(r)
+    }
+    fn conv_levels(&mut self, ls: &LsIdx) -> R<u32> {
+        let pers = ls.is_persistent();
+        if pers {
+            if let Some(&r) = self.ls_conv.get(&ls.word) {
+                return Ok(r);
+            }
+        }
+        let v = match self.st().store.ls_s().view(self.pers(), ls) {
+            Some(v) => v,
+            None => return Err(internal("nm: dangling level list")),
+        };
+        let mut xs = Vec::with_capacity(v.len());
+        for l in v.iter() {
+            xs.push(self.conv_level(l)?);
+        }
+        let r = self.ll_levels(&xs);
+        if pers {
+            self.ls_conv.insert(ls.word, r);
+        }
+        Ok(r)
+    }
+    pub fn names_list(&mut self, ns: &Vec<NIdx>) -> u32 {
+        let xs: Vec<u32> = ns.iter().map(|n| n.word).collect();
+        // name lists share the list pool; mark them with a sentinel so they never collide with level lists
+        let mut key = Vec::with_capacity(xs.len() + 1);
+        key.push(u32::MAX);
+        key.extend_from_slice(&xs);
+        if let Some(&i) = self.ll_map.get(&key) {
+            return i;
+        }
+        let i = self.ll_idx.len() as u32;
+        let off = self.ll.len() as u32;
+        self.ll.extend_from_slice(&xs);
+        self.ll_idx.push((off, xs.len() as u32, false));
+        self.ll_map.insert(key, i);
+        i
+    }
+
+    #[inline]
+    fn shift_down(m: u64) -> u64 {
+        let mut r = (m & LOW63) >> 1;
+        if m & OVF != 0 {
+            r |= OVF | (1u64 << 62);
+        }
+        r
+    }
+    fn push_node(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mut mask: u64) -> u32 {
+        if rng <= 63 {
+            mask &= (1u64 << rng) - 1;
+        }
+        let i = self.nd.len() as u32;
+        self.nd.push(Node { a, b, c, tag, flags, rng: rng.min(65535) as u16 });
+        self.nmask.push(mask);
+        self.c.nodes += 1;
+        i
+    }
+    pub fn mk_lit_node(&mut self, l: &Literal) -> u32 {
+        match l {
+            Literal::NatVal(p) => {
+                let n: &Nat = &**p;
+                match nat::to_u64(n) {
+                    Some(x) if x < (1u64 << 32) => self.push_node(N_NAT, x as u32, 0, 0, 0, 0, 0),
+                    _ => {
+                        let i = self.big_mk(nat::clone(n));
+                        self.push_node(N_BIG, i, 0, 0, 0, 0, 0)
+                    }
+                }
+            }
+            Literal::StrVal(p) => {
+                let i = self.blob_mk(false, (**p).clone());
+                self.push_node(N_STR, i, 0, 0, 0, 0, 0)
+            }
+            Literal::ByteArrayVal(p) => {
+                let i = self.blob_mk(true, (**p).iter().map(|&b| b as u32).collect());
+                self.push_node(N_BYTES, i, 0, 0, 0, 0, 0)
+            }
+        }
+    }
+
+    /// Convert a con-ron term to a node (memoised for persistent handles).
+    #[inline(never)]
+    pub fn cv_node(&mut self, e: &EIdx) -> R<u32> {
+        let pers = e.is_persistent();
+        let (wide, tag, idx) = (e.is_wide(), e.tag() as usize, e.idx_nat());
+        if pers {
+            let m = if wide { &self.amap } else { &self.emap[tag] };
+            if idx < m.len() && m[idx] != 0 {
+                return Ok(m[idx]);
+            }
+        }
+        let v = match self.st().store.view(self.pers(), e) {
+            Some(v) => v,
+            None => return Err(internal("nm: dangling expression")),
+        };
+        let r = match v {
+            ENodeView::BVar(i) => {
+                let m = if i < 63 { 1u64 << i } else { OVF };
+                let rng = (i + 1).min(1 << 30) as u32;
+                let i = self.nd.len() as u32;
+                self.nd.push(Node { a: v_u32(rng - 1), b: 0, c: 0, tag: N_BVAR, flags: 0, rng: rng.min(65535) as u16 });
+                self.nmask.push(m);
+                self.c.nodes += 1;
+                i
+            }
+            ENodeView::FVar(_, _) => return Err(CheckError::Invalid(code_points(&crate::arena::core::M_FVAR))),
+            ENodeView::Sort(l) => {
+                let l = self.conv_level(&l)?;
+                let f = if self.lv[l as usize].flags & LF_PARAM != 0 { NF_LP } else { 0 };
+                self.push_node(N_SORT, l, 0, 0, f, 0, 0)
+            }
+            ENodeView::Const(n, us) => {
+                let c = self.cid_of(n.word);
+                let ls = self.conv_levels(&us)?;
+                let f = if self.ll_idx[ls as usize].2 { NF_LP } else { 0 };
+                self.push_node(N_CONST, c, ls, 0, f, 0, 0)
+            }
+            ENodeView::App(f, a) => {
+                let f = self.cv_node(&f)?;
+                let a = self.cv_node(&a)?;
+                let (nf, na) = (self.nd[f as usize], self.nd[a as usize]);
+                let m = self.nmask[f as usize] | self.nmask[a as usize];
+                self.push_node(N_APP, f, a, 0, (nf.flags | na.flags) & NF_LP, (nf.rng as u32).max(na.rng as u32), m)
+            }
+            ENodeView::Lam(t, b) | ENodeView::ForallE(t, b) => {
+                let tg = if tag as u32 == ETAG_LAM { N_LAM } else { N_PI };
+                let t = self.cv_node(&t)?;
+                let b = self.cv_node(&b)?;
+                let (nt, nb) = (self.nd[t as usize], self.nd[b as usize]);
+                let m = self.nmask[t as usize] | Self::shift_down(self.nmask[b as usize]);
+                let rng = (nt.rng as u32).max(rng_dec(nb.rng));
+                self.push_node(tg, t, b, 0, (nt.flags | nb.flags) & NF_LP, rng, m)
+            }
+            ENodeView::LetE(t, v, b) => {
+                let t = self.cv_node(&t)?;
+                let v = self.cv_node(&v)?;
+                let b = self.cv_node(&b)?;
+                let (nt, nv, nb) = (self.nd[t as usize], self.nd[v as usize], self.nd[b as usize]);
+                let m = self.nmask[t as usize] | self.nmask[v as usize] | Self::shift_down(self.nmask[b as usize]);
+                let rng = (nt.rng as u32).max(nv.rng as u32).max(rng_dec(nb.rng));
+                self.push_node(N_LET, t, v, b, (nt.flags | nv.flags | nb.flags) & NF_LP, rng, m)
+            }
+            ENodeView::Lit(l) => self.mk_lit_node(&l),
+            ENodeView::Proj(n, i, x) => {
+                let c = self.cid_of(n.word);
+                let x = self.cv_node(&x)?;
+                let nx = self.nd[x as usize];
+                let m = self.nmask[x as usize];
+                self.push_node(N_PROJ, c, x, i as u32, nx.flags & NF_LP, nx.rng as u32, m)
+            }
+        };
+        if pers {
+            let m = if wide { &mut self.amap } else { &mut self.emap[tag] };
+            if idx >= m.len() {
+                let want = (idx + 1).max(m.len() * 2).max(1024);
+                m.resize(want, 0);
+            }
+            m[idx] = r;
+        }
+        Ok(r)
+    }
+
+    #[inline]
+    pub fn lp(&self, n: u32) -> bool {
+        self.nd[n as usize].flags & NF_LP != 0
+    }
+
+    // ------------------------------------------------------------ constants
+    pub fn cid_of(&mut self, word: u32) -> u32 {
+        if let Some(&c) = self.cmap.get(&word) {
+            return c;
+        }
+        let c = self.cinfo.len() as u32;
+        self.cinfo.push(CInfo {
+            name: word,
+            kind: K_NONE,
+            ty: 0,
+            val: 0,
+            lps: 0,
+            nlps: 0,
+            rank: 0,
+            regular: false,
+            eta: false,
+            never_zero: false,
+            nparams: 0,
+            nidx: 0,
+            ctors: Vec::new(),
+            cnp: 0,
+            cnf: 0,
+            induct: 0,
+            mi: 0,
+            rp: 0,
+            isk: false,
+            rules: Vec::new(),
+            tbl: None,
+            pi_arity: 0,
+            res_sort: NONE32,
+            pd_state: 0,
+            pd_level: 0,
+        });
+        self.cmap.insert(word, c);
+        c
+    }
+
+    /// The constant's kind, loading its record from the environment on first use.
+    #[inline]
+    pub fn kind(&mut self, c: u32) -> R<u8> {
+        let k = self.cinfo[c as usize].kind;
+        if k != K_NONE {
+            return Ok(k);
+        }
+        self.load_const(c)
+    }
+
+    #[inline(never)]
+    fn load_const(&mut self, c: u32) -> R<u8> {
+        let n = NIdx::of_word(self.cinfo[c as usize].name);
+        let info: &IConstantInfo = match ifenv_find(self.pers(), self.fe(), &n) {
+            None => return Ok(K_NONE),
+            Some(i) => i,
+        };
+        let cv: &IConstantVal = match info {
+            IConstantInfo::AxiomInfo(cv) => cv,
+            IConstantInfo::DefnInfo(cv, _, _) => cv,
+            IConstantInfo::ThmInfo(cv) => cv,
+            IConstantInfo::IndInfo(cv, _) => cv,
+            IConstantInfo::CtorInfo(cv, _, _, _) => cv,
+            IConstantInfo::RecInfo(cv, _, _, _, _) => cv,
+        };
+        let ty = self.cv_node(&cv.ty)?;
+        let lps = self.names_list(&cv.level_params);
+        let nlps = cv.level_params.len() as u32;
+        // syntactic Pi arity and residual sort
+        let mut ar = 0u32;
+        let mut t = ty;
+        while self.nd[t as usize].tag == N_PI {
+            ar += 1;
+            t = self.nd[t as usize].b;
+        }
+        let res_sort = if self.nd[t as usize].tag == N_SORT { self.nd[t as usize].a } else { NONE32 };
+        let mut kind = K_AX;
+        let mut val = 0;
+        let mut rank = 0u64;
+        let mut regular = false;
+        match info {
+            IConstantInfo::AxiomInfo(_) => {}
+            IConstantInfo::ThmInfo(_) => kind = K_THM,
+            IConstantInfo::DefnInfo(_, v, h) => {
+                kind = K_DEFN;
+                val = self.cv_node(v)?;
+                match h {
+                    ReducibilityHint::Opaque => rank = 0,
+                    ReducibilityHint::Abbrev => rank = u64::MAX,
+                    ReducibilityHint::Regular(x) => {
+                        rank = x + 1;
+                        regular = true
+                    }
+                }
+            }
+            IConstantInfo::IndInfo(_, caps) => {
+                kind = K_IND;
+                let ctors: Vec<u32> = caps.ctors.iter().map(|n| n.word).collect();
+                let ctors: Vec<u32> = ctors.into_iter().map(|w| self.cid_of(w)).collect();
+                let ci = &mut self.cinfo[c as usize];
+                ci.eta = caps.eta;
+                ci.never_zero = caps.never_zero;
+                ci.nparams = caps.nparams as u32;
+                ci.nidx = caps.n_idx as u32;
+                ci.ctors = ctors;
+            }
+            IConstantInfo::CtorInfo(_, np, nf, t) => {
+                kind = K_CTOR;
+                let ind = self.cid_of(t.word);
+                let ci = &mut self.cinfo[c as usize];
+                ci.cnp = *np as u32;
+                ci.cnf = *nf as u32;
+                ci.induct = ind;
+            }
+            IConstantInfo::RecInfo(_, mi, rp, isk, rules) => {
+                kind = K_REC;
+                let mut rs = Vec::with_capacity(rules.len());
+                for r in rules.iter() {
+                    let ctor = self.cid_of(r.ctor.word);
+                    let rhs = self.cv_node(&r.rhs)?;
+                    let mut b = rhs;
+                    let mut ok = true;
+                    for _ in 0..(*rp + r.nfields) {
+                        if self.nd[b as usize].tag == N_LAM {
+                            b = self.nd[b as usize].b;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    let (fire, lvls, pin_off, pin_len) = match &r.fire {
+                        IRecRuleFire::Plain => (0u8, 0, 0, 0),
+                        IRecRuleFire::Levels(ls) => {
+                            let mut xs = Vec::new();
+                            for l in ls.iter() {
+                                xs.push(self.conv_level(l)?);
+                            }
+                            (2u8, self.ll_levels(&xs), 0, 0)
+                        }
+                        IRecRuleFire::Nested(ls, pins) => {
+                            let mut xs = Vec::new();
+                            for l in ls.iter() {
+                                xs.push(self.conv_level(l)?);
+                            }
+                            let l = self.ll_levels(&xs);
+                            let mut ps = Vec::new();
+                            for p in pins.iter() {
+                                ps.push(self.cv_node(p)?);
+                            }
+                            let off = self.pin_pool.len() as u32;
+                            self.pin_pool.extend_from_slice(&ps);
+                            (1u8, l, off, ps.len() as u32)
+                        }
+                    };
+                    rs.push(Rule { ctor, nfields: r.nfields as u32, body: if ok { b } else { 0 }, fire, lvls, pin_off, pin_len });
+                }
+                let ci = &mut self.cinfo[c as usize];
+                ci.mi = *mi as u32;
+                ci.rp = *rp as u32;
+                ci.isk = *isk;
+                ci.rules = rs;
+            }
+        }
+        let ci = &mut self.cinfo[c as usize];
+        ci.ty = ty;
+        ci.val = val;
+        ci.lps = lps;
+        ci.nlps = nlps;
+        ci.rank = rank;
+        ci.regular = regular;
+        ci.pi_arity = ar;
+        ci.res_sort = res_sort;
+        ci.kind = kind;
+        Ok(kind)
+    }
+
+    /// The structure's projection table, if stored (loaded on demand).
+    pub fn tbl(&mut self, c: u32) -> R<bool> {
+        if self.cinfo[c as usize].tbl.is_some() {
+            return Ok(true);
+        }
+        if self.kind(c)? == K_NONE {
+            return Ok(false);
+        }
+        let n = NIdx::of_word(self.cinfo[c as usize].name);
+        match ifenv_find_table(self.pers(), self.fe(), &n) {
+            None => Ok(false),
+            Some(t) => {
+                let ctor = self.cid_of(t.ctor.word);
+                let lps = self.names_list(&t.level_params);
+                let mut bodies = Vec::with_capacity(t.bodies.len());
+                for b in t.bodies.iter() {
+                    bodies.push(self.cv_node(b)?);
+                }
+                self.cinfo[c as usize].tbl =
+                    Some(Box::new(Tbl { ctor, np: t.num_params as u32, nf: t.num_fields as u32, lps, bodies }));
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn stored(&mut self, c: u32) -> R<bool> {
+        Ok(self.kind(c)? != K_NONE)
+    }
+    pub fn nat_lit_stored(&mut self) -> R<bool> {
+        Ok(self.fe().nat_lit)
+    }
+    pub fn byte_lit_stored(&mut self) -> R<bool> {
+        Ok(crate::arena::env::byte_lit_stored_by(self.pers(), self.fe()))
+    }
+    pub fn str_lit_stored(&mut self) -> R<bool> {
+        Ok(self.fe().str_lit)
+    }
+    pub fn str_table_ok(&mut self) -> R<bool> {
+        let p = self.p.clone();
+        if !self.tbl(p.string)? {
+            return Ok(false);
+        }
+        let t = self.cinfo[p.string as usize].tbl.as_ref().unwrap();
+        Ok(t.nf > 1 && t.ctor == p.string_of_byte_array && t.np == 0 && t.nf == 2 && self.ll_len(t.lps) == 0)
+    }
+    pub fn byte_table_ok(&mut self) -> R<bool> {
+        let p = self.p.clone();
+        if !self.tbl(p.byte_array)? {
+            return Ok(false);
+        }
+        let t = self.cinfo[p.byte_array as usize].tbl.as_ref().unwrap();
+        Ok(t.ctor == p.byte_array_mk && t.np == 0 && t.nf == 1 && self.ll_len(t.lps) == 0)
+    }
+
+    // ------------------------------------------------------------ frames
+    // A frame is [inst, vd, mask lo, mask hi, far, n, entries...]: the entries are the
+    // bindings of the de Bruijn indices in the mask's low 63 bits, by decreasing index.
+    // Indices >= 63 live in `far`, an untrimmed hash-consed skip list (cells of
+    // [value, next, jump, len, vd]); index 63 is its head.  `far` is 0 unless the mask
+    // has the overflow bit.
+    #[inline(always)]
+    pub fn fr_mask(&self, f: u32) -> u64 {
+        let f = f as usize;
+        (self.fw[f + 2] as u64) | ((self.fw[f + 3] as u64) << 32)
+    }
+    #[inline(always)]
+    pub fn fr_vd(&self, f: u32) -> u32 {
+        self.fw[f as usize + 1]
+    }
+    #[inline(always)]
+    pub fn fr_inst(&self, f: u32) -> u32 {
+        self.fw[f as usize]
+    }
+    pub fn far_cons(&mut self, v: u32, next: u32) -> u32 {
+        let key = (((v as u64) + 1) << 32) | next as u64;
+        let r = self.far_tab.get(key);
+        if r != 0 {
+            return r;
+        }
+        let id = self.fc.len() as u32;
+        let (nlen, njump, nvd) = if next == 0 {
+            (0, 0, 0)
+        } else {
+            let n = next as usize;
+            (self.fc[n + 3], self.fc[n + 2], self.fc[n + 4])
+        };
+        let mut jump = next;
+        if next != 0 && njump != 0 {
+            let jl = self.fc[njump as usize + 3];
+            let jj = self.fc[njump as usize + 2];
+            let jjl = if jj == 0 { 0 } else { self.fc[jj as usize + 3] };
+            if nlen - jl == jl - jjl {
+                jump = jj;
+            }
+        }
+        let vd = if v == 0 { nvd } else { nvd.max(self.vals[v as usize].vd) };
+        self.fc.extend_from_slice(&[v, next, jump, nlen + 1, vd]);
+        self.far_tab.put(key, id);
+        id
+    }
+    pub fn far_lookup(&self, mut c: u32, k: u32) -> u32 {
+        if c == 0 {
+            return 0;
+        }
+        let len = self.fc[c as usize + 3];
+        if k >= len {
+            return 0;
+        }
+        let t = len - k;
+        loop {
+            let cu = c as usize;
+            if self.fc[cu + 3] == t {
+                return self.fc[cu];
+            }
+            let j = self.fc[cu + 2];
+            if j != 0 && self.fc[j as usize + 3] >= t {
+                c = j;
+            } else {
+                c = self.fc[cu + 1];
+            }
+        }
+    }
+    /// Value at de Bruijn index i (0 = absent).
+    #[inline]
+    pub fn fr_lookup(&self, f: u32, i: u32) -> u32 {
+        let fu = f as usize;
+        if i < 63 {
+            let m = self.fr_mask(f);
+            if (m >> i) & 1 == 0 {
+                return 0;
+            }
+            let pos = (((m & LOW63) >> i) >> 1).count_ones();
+            self.fw[fu + FH + pos as usize]
+        } else {
+            self.far_lookup(self.fw[fu + 4], i - 63)
+        }
+    }
+
+    fn fr_intern(&mut self, inst: u32, m: u64, far: u32, buf: &[u32]) -> u32 {
+        let mut h = h3(inst as u64, m, far as u64);
+        let mut vd = if far == 0 { 0 } else { self.fc[far as usize + 4] };
+        for &v in buf {
+            h = h3(h, v as u64, 0x51);
+            vd = vd.max(self.vals[v as usize].vd);
+        }
+        let h32 = (h >> 32) as u32;
+        self.ft.reserve1();
+        let mask = self.ft.s.len() - 1;
+        let mut i = (h32 >> (32 - self.ft.bits)) as usize;
+        let n = buf.len();
+        loop {
+            let s = self.ft.s[i];
+            if s == 0 {
+                break;
+            }
+            if (s >> 32) as u32 == h32 {
+                let o = (s as u32) as usize;
+                if self.fw[o] == inst
+                    && self.fw[o + 5] == n as u32
+                    && self.fw[o + 4] == far
+                    && self.fw[o + 2] == m as u32
+                    && self.fw[o + 3] == (m >> 32) as u32
+                    && self.fw[o + FH..o + FH + n] == *buf
+                {
+                    self.c.fr_found += 1;
+                    return o as u32;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+        let o = self.fw.len();
+        self.fw.extend_from_slice(&[inst, vd, m as u32, (m >> 32) as u32, far, n as u32]);
+        self.fw.extend_from_slice(buf);
+        self.ft.s[i] = ((h32 as u64) << 32) | o as u64;
+        self.ft.n += 1;
+        self.c.fr_new += 1;
+        o as u32
+    }
+
+    pub fn fr_root(&mut self, inst: u32) -> u32 {
+        self.fr_intern(inst, 0, 0, &[])
+    }
+
+    /// The frame for a node with mask `m` (and level-parameter flag `lp`) evaluated under
+    /// `src` extended as `push` says: 0 = as is, 1 = one more innermost binding `pv`,
+    /// 2 = one more innermost binding that the node does not use.
+    #[inline]
+    pub fn fr_make(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
+        self.c.fr_calls += 1;
+        let sm = self.fr_mask(src);
+        if push == 0 && (!self.sw_trim || (m == sm && (lp || self.fw[src as usize] == 0))) {
+            self.c.fr_same += 1;
+            return Ok(src);
+        }
+        self.fr_make_slow(src, m, lp, push, pv)
+    }
+    #[inline(never)]
+    fn fr_make_slow(&mut self, src: u32, mut m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
+        let sm = self.fr_mask(src);
+        let su = src as usize;
+        let sinst = self.fw[su];
+        let sfar = self.fw[su + 4];
+        let mut inst = if lp { sinst } else { 0 };
+        let mut push = push;
+        if !self.sw_trim {
+            inst = sinst;
+            let mut r = ((sm & LOW63) << 1) & LOW63;
+            if sm & OVF != 0 || (sm >> 62) & 1 != 0 {
+                r |= OVF;
+            }
+            m = r | 1;
+            if push == 2 {
+                push = 1;
+            }
+        }
+        let off = if push == 0 { 0 } else { 1 };
+        let mut far = 0u32;
+        if m & OVF != 0 {
+            far = sfar;
+            if off == 1 {
+                let v62 = if (sm >> 62) & 1 != 0 { self.fw[su + FH] } else { 0 };
+                if v62 != 0 || sfar != 0 {
+                    far = self.far_cons(v62, sfar);
+                }
+            }
+            if far == 0 {
+                m &= LOW63;
+            }
+        }
+        let mut buf = std::mem::take(&mut self.fbuf);
+        buf.clear();
+        let mut bits = m & LOW63;
+        while bits != 0 {
+            let i = 63 - bits.leading_zeros();
+            bits &= !(1u64 << i);
+            let v = if off == 1 && i == 0 {
+                if push == 1 {
+                    pv
+                } else {
+                    self.fbuf = buf;
+                    return Err(internal("nm: skipped binding is used"));
+                }
+            } else {
+                let x = self.fr_lookup(src, i - off);
+                if x == 0 {
+                    // masks over-approximate once an index beyond 62 is involved: an absent
+                    // binding is one the node cannot use
+                    m &= !(1u64 << i);
+                    continue;
+                }
+                x
+            };
+            buf.push(v);
+        }
+        let r = self.fr_intern(inst, m, far, &buf);
+        self.fbuf = buf;
+        Ok(r)
+    }
+
+    /// A frame from explicit bindings (outermost first) for a node with mask `m`.
+    pub fn fr_build(&mut self, inst: u32, vs: &[u32], m: u64, lp: bool) -> R<u32> {
+        let len = vs.len();
+        let mut m = m;
+        let mut inst = if lp { inst } else { 0 };
+        if !self.sw_trim {
+            inst = inst;
+            m = if len >= 63 { LOW63 | if len > 63 { OVF } else { 0 } } else { (1u64 << len) - 1 };
+        }
+        let mut far = 0u32;
+        if m & OVF != 0 && len > 63 {
+            for k in 0..len - 63 {
+                far = self.far_cons(vs[k], far);
+            }
+        } else {
+            m &= LOW63;
+        }
+        let mut buf = std::mem::take(&mut self.fbuf);
+        buf.clear();
+        let mut bits = m & LOW63;
+        while bits != 0 {
+            let i = (63 - bits.leading_zeros()) as usize;
+            bits &= !(1u64 << i);
+            if i >= len {
+                m &= !(1u64 << i);
+                continue;
+            }
+            buf.push(vs[len - 1 - i]);
+        }
+        let r = self.fr_intern(inst, m, far, &buf);
+        self.fbuf = buf;
+        Ok(r)
+    }
+
+    // ------------------------------------------------------------ substitution on values
+    /// `v` with the variable `x` replaced by `a` (the instantiation of a type computed at a
+    /// canonical variable).
+    pub fn subst(&mut self, v: u32, x: u32, a: u32) -> R<u32> {
+        let l = self.vals[x as usize].a;
+        if self.vals[v as usize].vd <= l {
+            return Ok(v);
+        }
+        let mut memo: HashMap<u32, u32> = HashMap::new();
+        self.c.substs += 1;
+        self.subst_go(v, x, a, l, &mut memo)
+    }
+    fn subst_go(&mut self, v: u32, x: u32, a: u32, l: u32, memo: &mut HashMap<u32, u32>) -> R<u32> {
+        if v == x {
+            return Ok(a);
+        }
+        let y = self.vals[v as usize];
+        if y.vd <= l {
+            return Ok(v);
+        }
+        if let Some(&r) = memo.get(&v) {
+            return Ok(r);
+        }
+        self.c.subst_nodes += 1;
+        let r = match y.tag {
+            V_VAR => {
+                let t = self.subst_go(y.b, x, a, l, memo)?;
+                self.intern(V_VAR, y.a, t, 0)
+            }
+            V_APP => {
+                let f = self.subst_go(y.a, x, a, l, memo)?;
+                let b = self.subst_go(y.b, x, a, l, memo)?;
+                if self.tag(f) == V_LAM {
+                    self.apply(f, b)?
+                } else {
+                    self.intern(V_APP, f, b, 0)
+                }
+            }
+            V_PROJ => {
+                let s = self.subst_go(y.b, x, a, l, memo)?;
+                self.intern(V_PROJ, y.a, s, y.head)
+            }
+            V_LAM | V_PI | V_LAMTY | V_THUNK => {
+                let f = y.b as usize;
+                let n = self.fw[f + 5] as usize;
+                let (inst, m, far) = (self.fw[f], self.fr_mask(y.b), self.fw[f + 4]);
+                let mut buf: Vec<u32> = Vec::with_capacity(n);
+                for k in 0..n {
+                    let e = self.fw[f + FH + k];
+                    buf.push(self.subst_go(e, x, a, l, memo)?);
+                }
+                let far2 = self.subst_far(far, x, a, l, memo)?;
+                let f2 = self.fr_intern(inst, m, far2, &buf);
+                self.intern(y.tag, y.a, f2, 0)
+            }
+            _ => v,
+        };
+        memo.insert(v, r);
+        Ok(r)
+    }
+    fn subst_far(&mut self, c: u32, x: u32, a: u32, l: u32, memo: &mut HashMap<u32, u32>) -> R<u32> {
+        if c == 0 || self.fc[c as usize + 4] <= l {
+            return Ok(c);
+        }
+        // collect the cells whose suffix mentions the variable, rebuild from the first clean one
+        let mut cells: Vec<u32> = Vec::new();
+        let mut cur = c;
+        while cur != 0 && self.fc[cur as usize + 4] > l {
+            cells.push(cur);
+            cur = self.fc[cur as usize + 1];
+        }
+        let mut acc = cur;
+        for &cell in cells.iter().rev() {
+            let v = self.fc[cell as usize];
+            let v2 = if v == 0 { 0 } else { self.subst_go(v, x, a, l, memo)? };
+            acc = self.far_cons(v2, acc);
+        }
+        Ok(acc)
+    }
+
+    // ------------------------------------------------------------ values
+    #[inline]
+    pub fn intern(&mut self, tag: u8, a: u32, b: u32, k: u32) -> u32 {
+        let h = h3(tag as u64 | ((k as u64) << 8), a as u64, b as u64);
+        let h32 = (h >> 32) as u32;
+        self.vt.reserve1();
+        let mask = self.vt.s.len() - 1;
+        let mut i = (h32 >> (32 - self.vt.bits)) as usize;
+        loop {
+            let s = unsafe { *self.vt.s.get_unchecked(i) };
+            if s == 0 {
+                break;
+            }
+            if (s >> 32) as u32 == h32 {
+                let id = s as u32;
+                let v = unsafe { self.vals.get_unchecked(id as usize) };
+                if v.tag == tag && v.a == a && v.b == b && (tag != V_PROJ || v.head == k) {
+                    self.c.vals_found += 1;
+                    return id;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+        let id = self.vals.len() as u32;
+        if id as usize > self.dbg_max {
+            panic!("nm: value limit");
+        }
+        let (vd, head, nargs) = match tag {
+            V_VAR => (a + 1, 0, 0),
+            V_LAM | V_PI | V_LAMTY | V_THUNK => (self.fw[b as usize + 1], 0, 0),
+            V_APP => {
+                let f = self.vals[a as usize];
+                let x = self.vals[b as usize];
+                let (h, n) = if f.tag == V_APP { (f.head, f.nargs.saturating_add(1)) } else { (a, 1) };
+                (f.vd.max(x.vd), h, n)
+            }
+            V_PROJ => (self.vals[b as usize].vd, k, 0),
+            _ => (0, 0, 0),
+        };
+        self.vals.push(Val { a, b, head, vd, unf: 0, tag, flags: 0, nargs });
+        self.vm.push(VMemo::default());
+        self.vt.s[i] = ((h32 as u64) << 32) | id as u64;
+        self.vt.n += 1;
+        self.c.vals_new += 1;
+        id
+    }
+    #[inline(always)]
+    pub fn tag(&self, v: u32) -> u8 {
+        unsafe { self.vals.get_unchecked(v as usize).tag }
+    }
+    #[inline(always)]
+    pub fn vd(&self, v: u32) -> u32 {
+        self.vals[v as usize].vd
+    }
+    #[inline]
+    pub fn head_of(&self, v: u32) -> u32 {
+        let x = &self.vals[v as usize];
+        if x.tag == V_APP {
+            x.head
+        } else {
+            v
+        }
+    }
+    #[inline]
+    pub fn nargs(&self, v: u32) -> u32 {
+        let x = &self.vals[v as usize];
+        if x.tag == V_APP {
+            x.nargs as u32
+        } else {
+            0
+        }
+    }
+    pub fn args_of(&self, v: u32) -> Vec<u32> {
+        let n = self.nargs(v) as usize;
+        let mut out = vec![0u32; n];
+        let mut x = v;
+        let mut i = n;
+        while i > 0 {
+            let y = &self.vals[x as usize];
+            i -= 1;
+            out[i] = y.b;
+            x = y.a;
+        }
+        out
+    }
+    pub fn arg_at(&self, v: u32, i: u32) -> u32 {
+        let n = self.nargs(v);
+        let mut x = v;
+        for _ in 0..(n - 1 - i) {
+            x = self.vals[x as usize].a;
+        }
+        self.vals[x as usize].b
+    }
+    /// The spine cut to its first k arguments.
+    pub fn prefix(&self, v: u32, k: u32) -> u32 {
+        let n = self.nargs(v);
+        let mut x = v;
+        for _ in 0..(n - k) {
+            x = self.vals[x as usize].a;
+        }
+        x
+    }
+    pub fn mk_const(&mut self, c: u32, ls: u32) -> u32 {
+        self.intern(V_CONST, c, ls, 0)
+    }
+    pub fn mk_small(&mut self, n: u64) -> u32 {
+        if n < (1u64 << 32) {
+            self.intern(V_NAT, n as u32, 0, 0)
+        } else {
+            let i = self.big_mk(nat::from_u64(n));
+            self.intern(V_BIG, i, 0, 0)
+        }
+    }
+    pub fn mk_nat(&mut self, n: Nat) -> u32 {
+        match nat::to_u64(&n) {
+            Some(x) if x < (1u64 << 32) => self.intern(V_NAT, x as u32, 0, 0),
+            _ => {
+                let i = self.big_mk(n);
+                self.intern(V_BIG, i, 0, 0)
+            }
+        }
+    }
+    /// A fresh variable for a binder whose closure(s) have variable depth `vd`.
+    #[inline]
+    pub fn fresh(&mut self, vd: u32, ty: u32) -> u32 {
+        let l = vd.max(self.vals[ty as usize].vd);
+        self.intern(V_VAR, l, ty, 0)
+    }
+
+    // union-find
+    #[inline]
+    pub fn find(&mut self, mut v: u32) -> u32 {
+        loop {
+            let p = self.vm[v as usize].uf;
+            if p == 0 {
+                return v;
+            }
+            let g = self.vm[p as usize].uf;
+            if g == 0 {
+                return p;
+            }
+            self.vm[v as usize].uf = g;
+            v = g;
+        }
+    }
+    #[inline]
+    pub fn union(&mut self, a: u32, b: u32) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.c.unions += 1;
+            // the later value (usually the more reduced one) becomes the root
+            if ra < rb {
+                self.vm[ra as usize].uf = rb;
+            } else {
+                self.vm[rb as usize].uf = ra;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ eval
+    /// Thunk creation: no reduction happens here.  Leaves are values; App/Let are
+    /// hash-consed thunks (node, trimmed frame); Proj is a projection value on a thunk.
+    pub fn eval(&mut self, n: u32, env: u32) -> R<u32> {
+        let nd = self.nd[n as usize];
+        match nd.tag {
+            N_BVAR => {
+                let v = self.fr_lookup(env, nd.a);
+                if v == 0 {
+                    return Err(internal("nm: loose bound variable (eval)"));
+                }
+                Ok(v)
+            }
+            N_SORT => {
+                let l = self.linst(nd.a, self.fw[env as usize]);
+                Ok(self.intern(V_SORT, l, 0, 0))
+            }
+            N_CONST => {
+                let ls = self.lsinst(nd.b, self.fw[env as usize]);
+                Ok(self.intern(V_CONST, nd.a, ls, 0))
+            }
+            N_NAT => Ok(self.intern(V_NAT, nd.a, 0, 0)),
+            N_BIG => Ok(self.intern(V_BIG, nd.a, 0, 0)),
+            N_STR => Ok(self.intern(V_STR, nd.a, 0, 0)),
+            N_BYTES => Ok(self.intern(V_BYTES, nd.a, 0, 0)),
+            N_PROJ => {
+                let ve = self.eval(nd.b, env)?;
+                Ok(self.intern(V_PROJ, nd.a, ve, nd.c))
+            }
+            _ => {
+                self.c.eval_calls += 1;
+                let f = self.fr_make(env, self.nmask[n as usize], nd.flags & NF_LP != 0, 0, 0)?;
+                let t = match nd.tag {
+                    N_LAM => V_LAM,
+                    N_PI => V_PI,
+                    _ => V_THUNK,
+                };
+                Ok(self.intern(t, n, f, 0))
+            }
+        }
+    }
+
+    /// Frame for `body` under `env` plus the binding `v`.
+    #[inline]
+    pub fn open(&mut self, body: u32, env: u32, v: u32) -> R<u32> {
+        let m = self.nmask[body as usize];
+        let lp = self.lp(body);
+        if m & 1 == 0 && self.sw_trim {
+            self.c.beta_skip += 1;
+            self.fr_make(env, m, lp, 2, 0)
+        } else {
+            self.fr_make(env, m, lp, 1, v)
+        }
+    }
+
+    /// Application at a head: the function is head-normalised (whnf-core), beta fires,
+    /// the argument stays a thunk.
+    pub fn apply(&mut self, vf: u32, va: u32) -> R<u32> {
+        let mut vf = vf;
+        let t = self.tag(vf);
+        if t == V_THUNK || t == V_APP || t == V_PROJ {
+            vf = self.whnf_core(vf, true)?;
+        }
+        let f = self.vals[vf as usize];
+        if f.tag == V_LAM {
+            self.c.beta += 1;
+            let body = self.nd[f.a as usize].b;
+            let f2 = self.open(body, f.b, va)?;
+            self.eval(body, f2)
+        } else {
+            Ok(self.intern(V_APP, vf, va, 0))
+        }
+    }
+    pub fn apply_all(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
+        for &a in args {
+            f = self.apply(f, a)?;
+        }
+        Ok(f)
+    }
+}
+
+#[inline(always)]
+fn v_u32(x: u32) -> u32 {
+    x
+}
+
+/// The range of a binder's body seen from outside; 65535 is "65535 or more" and stays.
+#[inline(always)]
+fn rng_dec(r: u16) -> u32 {
+    if r == 65535 {
+        65535
+    } else {
+        (r as u32).saturating_sub(1)
+    }
+}

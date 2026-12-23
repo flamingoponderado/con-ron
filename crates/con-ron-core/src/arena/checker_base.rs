@@ -710,12 +710,15 @@ pub fn check_constant_val(
         Err(e) => Err(e),
         Ok(()) => match check_constant_val_tail(pers, st, fe, cv) {
             Err(e) => Err(e),
-            Ok(()) => match infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, &cv.ty) {
+            Ok(()) => match crate::nm::hook::check_type(pers, st, fe, cv) {
+              Some(r) => r,
+              None => match infer_type_core(pers, st, mode, fe, CHECK_FUEL, 0, &cv.ty) {
                 Err(e) => Err(e),
                 Ok(stype) => match ensure_sort_core(pers, st, mode, fe, CHECK_FUEL, 0, &stype) {
                     Err(e) => Err(e),
                     Ok(_u) => Ok(()),
                 },
+              },
             },
         },
     }

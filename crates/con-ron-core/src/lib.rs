@@ -81,4 +81,5 @@ pub mod arena;
 pub mod driver;
 pub mod frontend;
 pub mod kernel;
+pub mod nm;
 pub mod ron;

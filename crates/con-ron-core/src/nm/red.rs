@@ -469,7 +469,7 @@ impl Nm {
             Some(i) => i,
             None => {
                 if c == self.p.byte_array_get {
-                    let a = self.vals[v.a as usize].b;
+                    let a = self.sp[v.a as usize];
                     let wa = self.whnf(a)?;
                     let wav = self.vals[wa as usize];
                     if wav.tag != V_BYTES {
@@ -496,7 +496,7 @@ impl Nm {
         if !self.nat_lit_stored()? {
             return Ok(None);
         }
-        let a = self.vals[v.a as usize].b;
+        let a = self.sp[v.a as usize];
         let wa = self.whnf(a)?;
         if self.raw_nat_is_none(wa) {
             return Ok(None);
@@ -572,15 +572,15 @@ impl Nm {
         let l0 = self.ll_levels(&[0]);
         let et = self.mk_const(elem_ty, 0);
         let nil = self.mk_const(p.list_nil, l0);
-        let mut acc = self.intern(V_APP, nil, et, 0);
+        let mut acc = self.mk_app(nil, &[et]);
         let cons = self.mk_const(p.list_cons, l0);
-        let cons1 = self.intern(V_APP, cons, et, 0);
+        let cons1 = self.mk_app(cons, &[et]);
         let ofnat = self.mk_const(of_nat, 0);
         for &b in xs.iter().rev() {
             let lit = self.mk_small(b as u64);
-            let x = self.intern(V_APP, ofnat, lit, 0);
-            let c2 = self.intern(V_APP, cons1, x, 0);
-            acc = self.intern(V_APP, c2, acc, 0);
+            let x = self.mk_app(ofnat, &[lit]);
+            let c2 = self.mk_app(cons1, &[x]);
+            acc = self.mk_app(c2, &[acc]);
         }
         Ok(acc)
     }
@@ -592,8 +592,8 @@ impl Nm {
         let l0 = self.ll_levels(&[0]);
         let u8t = self.mk_const(p.uint8, 0);
         let mk = self.mk_const(p.array_mk, l0);
-        let mk1 = self.intern(V_APP, mk, u8t, 0);
-        Ok(self.intern(V_APP, mk1, l, 0))
+        let mk1 = self.mk_app(mk, &[u8t]);
+        Ok(self.mk_app(mk1, &[l]))
     }
     /// `String.ofList [Char.ofNat c, ...]`
     pub fn str_lit_of_list(&mut self, blob: u32) -> R<u32> {
@@ -601,7 +601,7 @@ impl Nm {
         let cps = self.blobs[blob as usize].clone();
         let l = self.lit_list(p.char_, p.char_of_nat, &cps)?;
         let of = self.mk_const(p.string_of_list, 0);
-        Ok(self.intern(V_APP, of, l, 0))
+        Ok(self.mk_app(of, &[l]))
     }
 
     /// reduceProjCore on a reduced subject.
@@ -812,7 +812,7 @@ impl Nm {
         let mut fab = self.apply_all(c, &args)?;
         for j in 0..nf {
             let pj = self.intern(V_PROJ, t, major, j);
-            fab = self.intern(V_APP, fab, pj, 0);
+            fab = self.mk_app(fab, &[pj]);
         }
         cnt!(self, iota_eta);
         Ok(fab)
@@ -833,12 +833,12 @@ impl Nm {
             }
             let s = self.mk_const(p.nat_succ, 0);
             let n = self.intern(V_NAT, x.a - 1, 0, 0);
-            return Ok(self.intern(V_APP, s, n, 0));
+            return Ok(self.mk_app(s, &[n]));
         }
         let n = nat::pred(&self.nats[x.a as usize]);
         let s = self.mk_const(p.nat_succ, 0);
         let n = self.mk_nat(n);
-        Ok(self.intern(V_APP, s, n, 0))
+        Ok(self.mk_app(s, &[n]))
     }
 
     fn prepare_major(&mut self, rec: u32, major: u32) -> R<u32> {

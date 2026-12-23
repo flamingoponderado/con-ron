@@ -497,6 +497,36 @@ impl Nm {
 
     // ------------------------------------------------------------ inference on values
     /// The type of a value (infer-only grade; the value's origin was checked).
+    /// `t` := the type of a value of type `t` applied to the VALUES `args` (no argument is checked).
+    pub fn tel_apply(&mut self, t: &mut u32, args: &[u32]) -> R<()> {
+        let n = args.len();
+        let mut i = 0usize;
+        while i < n {
+            let w = self.ensure_pi(*t)?;
+            let wv = self.vals[w as usize];
+            if self.sw_tel && self.sw_trim && wv.tag == V_PI && self.nmask[wv.a as usize] & OVF == 0 {
+                // walk the Pi nodes while they last
+                let mut pn = wv.a;
+                let mut j = 0usize;
+                loop {
+                    let x = self.nd[pn as usize];
+                    if x.tag != N_PI || i + j >= n || self.nmask[x.b as usize] & OVF != 0 {
+                        break;
+                    }
+                    pn = x.b;
+                    j += 1;
+                }
+                if j > 0 {
+                    *t = self.eval_n(pn, wv.b, &args[i..i + j])?;
+                    i += j;
+                    continue;
+                }
+            }
+            *t = self.pi_cod(w, args[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
     pub fn infer_val(&mut self, v: u32) -> R<u32> {
         let m = self.vm[v as usize].ty;
         if m != 0 {
@@ -530,9 +560,10 @@ impl Nm {
                 self.intern(V_SORT, l, 0, 0)
             }
             V_APP => {
-                let ft = self.infer_val(x.a)?;
-                let w = self.ensure_pi(ft)?;
-                self.pi_cod(w, x.b)?
+                let mut t = self.infer_val(x.head)?;
+                let args = self.args_of(v);
+                self.tel_apply(&mut t, &args)?;
+                t
             }
             V_PROJ => {
                 let tp = self.infer_val(x.b)?;
@@ -557,14 +588,18 @@ impl Nm {
                 self.intern(V_LAMTY, x.a, x.b, 0)
             }
             V_APP => {
-                let ft = self.infer_val_full(x.a)?;
-                let w = self.ensure_pi(ft)?;
-                let ta = self.infer_val_full(x.b)?;
-                let d = self.pi_dom(w)?;
-                if !self.conv_ty(ta, d)? {
-                    return Err(inv(&M_APP_MISMATCH));
+                let mut t = self.infer_val_full(x.head)?;
+                let args = self.args_of(v);
+                for &a in args.iter() {
+                    let w = self.ensure_pi(t)?;
+                    let ta = self.infer_val_full(a)?;
+                    let d = self.pi_dom(w)?;
+                    if !self.conv_ty(ta, d)? {
+                        return Err(inv(&M_APP_MISMATCH));
+                    }
+                    t = self.pi_cod(w, a)?;
                 }
-                self.pi_cod(w, x.b)?
+                t
             }
             V_PROJ => {
                 self.infer_val_full(x.b)?;
@@ -1167,21 +1202,15 @@ impl Nm {
         }
         let af = self.arg_flags(a, fl)?;
         if rev {
-            let (mut x, mut y) = (a, b);
-            loop {
-                let (vx, vy) = (self.vals[x as usize], self.vals[y as usize]);
-                if vx.tag != V_APP {
-                    return Ok(true);
-                }
-                if vx.b != vy.b && !self.conv_t(vx.b, vy.b, af)? {
+            let n = self.nargs(a) as usize;
+            let (oa, ob) = (self.vals[a as usize].a as usize, self.vals[b as usize].a as usize);
+            for k in (0..n).rev() {
+                let (p, q) = (self.sp[oa + k], self.sp[ob + k]);
+                if p != q && !self.conv_t(p, q, af)? {
                     return Ok(false);
                 }
-                if vx.a == vy.a {
-                    return Ok(true);
-                }
-                x = vx.a;
-                y = vy.a;
             }
+            return Ok(true);
         }
         self.args_conv_fwd(a, b, af)
     }
@@ -1203,14 +1232,18 @@ impl Nm {
         }
     }
     fn args_conv_fwd(&mut self, x: u32, y: u32, af: u8) -> R<bool> {
-        let (vx, vy) = (self.vals[x as usize], self.vals[y as usize]);
-        if vx.tag != V_APP || x == y {
+        if x == y {
             return Ok(true);
         }
-        if !self.args_conv_fwd(vx.a, vy.a, af)? {
-            return Ok(false);
+        let n = self.nargs(x) as usize;
+        let (oa, ob) = (self.vals[x as usize].a as usize, self.vals[y as usize].a as usize);
+        for k in 0..n {
+            let (p, q) = (self.sp[oa + k], self.sp[ob + k]);
+            if p != q && !self.conv_t(p, q, af)? {
+                return Ok(false);
+            }
         }
-        Ok(vx.b == vy.b || self.conv_t(vx.b, vy.b, af)?)
+        Ok(true)
     }
 
     /// The stuck side of a one-sided delta step: a String literal against `String.ofList _`
@@ -1541,7 +1574,7 @@ impl Nm {
             cnt!(self, eta_typed);
         }
         let body = self.eval(nl.b, f2)?;
-        let ox = self.intern(V_APP, o, x, 0);
+        let ox = self.mk_app(o, &[x]);
         self.conv_t(body, ox, bf)
     }
 
@@ -1580,7 +1613,7 @@ impl Nm {
             }
             let d = self.pi_dom(ta)?;
             let x = self.fresh(self.vd(a).max(self.vd(b)).max(self.vd(ta)), d);
-            a = self.intern(V_APP, a, x, 0);
+            a = self.mk_app(a, &[x]);
             b = self.apply(b, x)?;
             ta = self.pi_cod(ta, x)?;
         }
@@ -1743,7 +1776,7 @@ impl Nm {
             }
             let d = self.pi_dom(w)?;
             let x = self.fresh(self.vd(a).max(self.vd(f)).max(self.vd(w)), d);
-            f = self.intern(V_APP, f, x, 0);
+            f = self.mk_app(f, &[x]);
             tf = self.pi_cod(w, x)?;
             if fl & ST == 0 {
                 let wg = self.whnf(tg)?;

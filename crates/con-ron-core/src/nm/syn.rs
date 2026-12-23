@@ -68,7 +68,15 @@ impl Nm {
                     return false;
                 }
                 let r = match vx.tag {
-                    V_APP => vx.nargs == vy.nargs && self.syn_go(S::V(vx.a), S::V(vy.a)) && self.syn_go(S::V(vx.b), S::V(vy.b)),
+                    V_APP => {
+                        let mut ok = vx.nargs == vy.nargs && self.syn_go(S::V(vx.head), S::V(vy.head));
+                        let mut j = 0u32;
+                        while ok && j < vx.nargs as u32 {
+                            ok = self.syn_go(S::V(self.sp[(vx.a + j) as usize]), S::V(self.sp[(vy.a + j) as usize]));
+                            j += 1;
+                        }
+                        ok
+                    }
                     V_PROJ => vx.a == vy.a && vx.head == vy.head && self.syn_go(S::V(vx.b), S::V(vy.b)),
                     V_CONST => vx.a == vy.a && self.lvs_eq(vx.b, vy.b),
                     V_SORT => self.lv_eq(vx.a, vy.a),
@@ -125,7 +133,20 @@ impl Nm {
         let x = self.nd[n as usize];
         let vy = self.vals[y as usize];
         match (x.tag, vy.tag) {
-            (N_APP, V_APP) => self.syn_go(S::C(x.a, f, k), S::V(vy.a)) && self.syn_go(S::C(x.b, f, k), S::V(vy.b)),
+            (N_APP, V_APP) => {
+                // the node's spine against the value's: same length, head against head
+                let mut m = n;
+                let mut j = vy.nargs as u32;
+                while j > 0 {
+                    let xn = self.nd[m as usize];
+                    if xn.tag != N_APP || !self.syn_go(S::C(xn.b, f, k), S::V(self.sp[(vy.a + j - 1) as usize])) {
+                        return false;
+                    }
+                    m = xn.a;
+                    j -= 1;
+                }
+                self.syn_go(S::C(m, f, k), S::V(vy.head))
+            }
             (N_CONST, V_CONST) => {
                 if x.a != vy.a {
                     return false;

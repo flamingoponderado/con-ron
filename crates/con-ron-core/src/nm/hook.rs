@@ -394,7 +394,15 @@ impl Nm {
             V_PI => format!("PI@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
             V_LAMTY => format!("LAMTY@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
             V_THUNK => format!("TH@{}<{}>{}", v, self.show_node(x.a, d), self.show_fr(x.b, d - 1)),
-            V_APP => format!("({} {})", self.show(x.a, d), self.show(x.b, d - 1)),
+            V_APP => {
+                let mut o = format!("({}", self.show(x.head, d));
+                for &a in self.app_args(v) {
+                    o.push(' ');
+                    o.push_str(&self.show(a, d - 1));
+                }
+                o.push(')');
+                o
+            }
             V_PROJ => format!("{}.{}", self.show(x.b, d - 1), x.head),
             _ => "?".into(),
         }

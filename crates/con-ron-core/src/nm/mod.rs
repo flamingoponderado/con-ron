@@ -70,7 +70,7 @@ impl Tab64 {
     fn idx(&self, k: u64) -> usize {
         (k.wrapping_mul(0x9E3779B97F4A7C15) >> (64 - self.bits)) as usize
     }
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, k: u64) -> u32 {
         let m = self.s.len() - 1;
         let mut i = self.idx(k);
@@ -85,27 +85,29 @@ impl Tab64 {
             i = (i + 1) & m;
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn put(&mut self, k: u64, v: u32) {
-        if (self.n + 1) * 2 > self.s.len() {
+        if self.n.wrapping_add(1).wrapping_mul(2) > self.s.len() {
             self.grow();
         }
         let m = self.s.len() - 1;
         let mut i = self.idx(k);
         loop {
-            let kk = self.s[i].0;
-            if kk == k {
-                self.s[i].1 = v;
+            let e = unsafe { self.s.get_unchecked_mut(i) };
+            if e.0 == k {
+                e.1 = v;
                 return;
             }
-            if kk == 0 {
-                self.s[i] = (k, v);
-                self.n += 1;
+            if e.0 == 0 {
+                *e = (k, v);
+                self.n = self.n.wrapping_add(1);
                 return;
             }
             i = (i + 1) & m;
         }
     }
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self) {
         let old = std::mem::replace(&mut self.s, vec![(0, 0); 2usize << self.bits]);
         self.bits += 1;
@@ -254,7 +256,7 @@ pub const V_VAR: u8 = 7; // a=level, b=type value
 pub const V_LAM: u8 = 8; // a=node, b=frame
 pub const V_PI: u8 = 9; // a=node, b=frame
 pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
-pub const V_APP: u8 = 11; // a=fn, b=arg ; head, nargs
+pub const V_APP: u8 = 11; // N-ary neutral: a=offset of the arguments in `sp`, b=last argument ; head, nargs
 pub const V_PROJ: u8 = 12; // a=struct cid, b=subject ; head=field index
 pub const V_THUNK: u8 = 13; // a=node (App/Let), b=frame : unevaluated
 
@@ -578,6 +580,8 @@ pub struct Nm {
     // flushable region
     pub vals: Vec<Val>,
     pub vm: Vec<VMemo>,
+    /// argument pool of the application spines (region)
+    pub sp: Vec<u32>,
     pub vt: ITab,
     pub fw: Vec<u32>,
     pub ft: ITab,
@@ -701,6 +705,7 @@ impl Nm {
             nat_stored: false,
             vals: Vec::new(),
             vm: Vec::new(),
+            sp: Vec::new(),
             vt: ITab::new(16),
             fw: Vec::new(),
             ft: ITab::new(16),
@@ -732,6 +737,8 @@ impl Nm {
         self.vals.push(Val { a: 0, b: 0, head: 0, vd: 0, unf: 0, tag: V_DUMMY, flags: 0, nargs: 0 });
         self.vm.clear();
         self.vm.push(VMemo::default());
+        self.sp.clear();
+        self.sp.push(0);
         self.vt.clear();
         self.fw.clear();
         self.fw.resize(8, 0);
@@ -1685,14 +1692,25 @@ impl Nm {
     /// The frame for a node with mask `m` (and level-parameter flag `lp`) evaluated under
     /// `src` extended as `push` says: 0 = as is, 1 = one more innermost binding `pv`,
     /// 2 = one more innermost binding that the node does not use.
-    #[inline]
+    #[inline(always)]
     pub fn fr_make(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
         cnt!(self, fr_calls);
-        let sm = self.fr_mask(src);
-        if push == 0 && (!self.sw_trim || (m == sm && (lp || self.fw[src as usize] == 0))) {
-            cnt!(self, fr_same);
-            return Ok(src);
+        if push == 0 {
+            let su = src as usize;
+            debug_assert!(su + FH <= self.fw.len());
+            let (i0, sm) = unsafe {
+                let p = self.fw.as_ptr().add(su);
+                (*p, (*p.add(2) as u64) | ((*p.add(3) as u64) << 32))
+            };
+            if !self.sw_trim || (m == sm && (lp || i0 == 0)) {
+                cnt!(self, fr_same);
+                return Ok(src);
+            }
         }
+        self.fr_make_c(src, m, lp, push, pv)
+    }
+    #[inline(never)]
+    fn fr_make_c(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
         if !self.sw_frc {
             return self.fr_make_slow(src, m, lp, push, pv);
         }
@@ -1709,7 +1727,7 @@ impl Nm {
         Ok(r)
     }
     /// Builds the candidate frame at the end of `fw` and interns it in place.
-    #[inline(never)]
+    #[inline]
     fn fr_make_slow(&mut self, src: u32, m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
         if !self.sw_trim {
             return self.fr_make_notrim(src, m, lp, push, pv);
@@ -1754,21 +1772,25 @@ impl Nm {
         unsafe {
             let base = self.fw.as_mut_ptr();
             let dst = base.add(o + FH);
-            let mut sp = base.add(su + FH) as *const u32;
-            let mut s = sm63;
+            let sp = base.add(su + FH) as *const u32;
             let mut t = take;
-            while t != 0 {
-                let i = 63 - s.leading_zeros();
-                let bit = 1u64 << i;
-                s ^= bit;
-                if t & bit != 0 {
-                    let v = *sp;
+            if t == sm63 {
+                let cnt = *base.add(su + 5) as usize;
+                while k < cnt {
+                    let v = *sp.add(k);
                     *dst.add(k) = v;
                     h = Self::fr_h1(h, v);
                     k += 1;
-                    t ^= bit;
                 }
-                sp = sp.add(1);
+            } else {
+                while t != 0 {
+                    let i = 63 - t.leading_zeros();
+                    t ^= 1u64 << i;
+                    let v = *sp.add(((sm63 >> i) >> 1).count_ones() as usize);
+                    *dst.add(k) = v;
+                    h = Self::fr_h1(h, v);
+                    k += 1;
+                }
             }
             if extra {
                 *dst.add(k) = pv;
@@ -1861,21 +1883,25 @@ impl Nm {
         unsafe {
             let base = self.fw.as_mut_ptr();
             let dst = base.add(o + FH);
-            let mut sp = base.add(su + FH) as *const u32;
-            let mut s = sm63;
+            let sp = base.add(su + FH) as *const u32;
             let mut t = take;
-            while t != 0 {
-                let i = 63 - s.leading_zeros();
-                let bit = 1u64 << i;
-                s ^= bit;
-                if t & bit != 0 {
-                    let v = *sp;
+            if t == sm63 {
+                let cnt = *base.add(su + 5) as usize;
+                while n < cnt {
+                    let v = *sp.add(n);
                     *dst.add(n) = v;
                     h = Self::fr_h1(h, v);
                     n += 1;
-                    t ^= bit;
                 }
-                sp = sp.add(1);
+            } else {
+                while t != 0 {
+                    let i = 63 - t.leading_zeros();
+                    t ^= 1u64 << i;
+                    let v = *sp.add(((sm63 >> i) >> 1).count_ones() as usize);
+                    *dst.add(n) = v;
+                    h = Self::fr_h1(h, v);
+                    n += 1;
+                }
             }
             let mut l = low;
             while l != 0 {
@@ -2020,9 +2046,13 @@ impl Nm {
                 return Err(internal("nm: subst under a dependent variable"));
             }
             V_APP => {
-                let f = self.subst_go(y.a, x, a, l, memo)?;
-                let b = self.subst_go(y.b, x, a, l, memo)?;
-                self.apply(f, b)?
+                let f = self.subst_go(y.head, x, a, l, memo)?;
+                let old = self.args_of(v);
+                let mut args: Vec<u32> = Vec::with_capacity(old.len());
+                for &e in old.iter() {
+                    args.push(self.subst_go(e, x, a, l, memo)?);
+                }
+                self.apply_all(f, &args)?
             }
             V_PROJ => {
                 let s = self.subst_go(y.b, x, a, l, memo)?;
@@ -2109,15 +2139,7 @@ impl Nm {
         let (vd, head, nargs) = match tag {
             V_VAR => (a + 1, 0, 0),
             V_LAM | V_PI | V_LAMTY | V_THUNK => (self.fw[b as usize + 1], 0, 0),
-            V_APP => {
-                let f = self.vals[a as usize];
-                let x = self.vals[b as usize];
-                let (h, n) = if f.tag == V_APP { (f.head, f.nargs.saturating_add(1)) } else { (a, 1) };
-                if f.tag == V_APP && f.nargs == u16::MAX {
-                    self.poison = true; // spine longer than 65535: nargs would be wrong
-                }
-                (f.vd.max(x.vd), h, n)
-            }
+            V_APP => panic!("nm: spines are made by mk_app"),
             V_PROJ => (self.vals[b as usize].vd, k, 0),
             _ => (0, 0, 0),
         };
@@ -2155,35 +2177,147 @@ impl Nm {
             0
         }
     }
-    pub fn args_of(&self, v: u32) -> Vec<u32> {
-        let n = self.nargs(v) as usize;
-        let mut out = vec![0u32; n];
-        let mut x = v;
-        let mut i = n;
-        while i > 0 {
-            let y = &self.vals[x as usize];
-            i -= 1;
-            out[i] = y.b;
-            x = y.a;
+    /// The arguments of a spine (empty for a non-application).
+    #[inline]
+    pub fn app_args(&self, v: u32) -> &[u32] {
+        let x = &self.vals[v as usize];
+        if x.tag == V_APP {
+            &self.sp[x.a as usize..x.a as usize + x.nargs as usize]
+        } else {
+            &[]
         }
-        out
     }
+    pub fn args_of(&self, v: u32) -> Vec<u32> {
+        self.app_args(v).to_vec()
+    }
+    #[inline]
     pub fn arg_at(&self, v: u32, i: u32) -> u32 {
-        let n = self.nargs(v);
-        let mut x = v;
-        for _ in 0..(n - 1 - i) {
-            x = self.vals[x as usize].a;
+        let x = &self.vals[v as usize];
+        debug_assert!(x.tag == V_APP && i < x.nargs as u32);
+        self.sp[(x.a + i) as usize]
+    }
+    #[inline(always)]
+    fn app_h1(h: u64, v: u32) -> u64 {
+        (h.rotate_left(23) ^ v as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
+    }
+    /// The neutral application of `f` (not a lambda, not a thunk; a spine is extended) to `more`.
+    /// One value per (head, argument list).
+    pub fn mk_app(&mut self, f: u32, more: &[u32]) -> u32 {
+        if more.is_empty() {
+            return f;
         }
-        self.vals[x as usize].b
+        let fv = self.vals[f as usize];
+        let (head, off, n0) = if fv.tag == V_APP { (fv.head, fv.a as usize, fv.nargs as usize) } else { (f, 0usize, 0usize) };
+        let mut more = more;
+        if n0 + more.len() > 65535 {
+            // a spine longer than 65535 arguments: the run is poisoned (every check rejects)
+            self.poison = true;
+            more = &more[..65535 - n0];
+            if more.is_empty() {
+                return f;
+            }
+        }
+        let n = n0 + more.len();
+        let mut h = ((head as u64) ^ ((n as u64) << 40) ^ 0xB5).wrapping_mul(0x9E3779B97F4A7C15);
+        self.vt.reserve1();
+        let mask = self.vt.s.len() - 1;
+        let i;
+        unsafe {
+            let sp = self.sp.as_ptr();
+            for j in 0..n0 {
+                h = Self::app_h1(h, *sp.add(off + j));
+            }
+            for &a in more {
+                h = Self::app_h1(h, a);
+            }
+            h ^= h >> 29;
+            h = h.wrapping_mul(0x165667B19E3779F9);
+            let h32 = (h >> 32) as u32;
+            let mut ix = (h32 >> (32 - self.vt.bits)) as usize;
+            let tab = self.vt.s.as_ptr();
+            let vals = self.vals.as_ptr();
+            'probe: loop {
+                let s = *tab.add(ix);
+                if s == 0 {
+                    break;
+                }
+                if (s >> 32) as u32 == h32 {
+                    let id = s as u32;
+                    let v = &*vals.add(id as usize);
+                    if v.tag == V_APP && v.head == head && v.nargs as usize == n {
+                        let q = sp.add(v.a as usize);
+                        if v.a as usize != off {
+                            for j in 0..n0 {
+                                if *q.add(j) != *sp.add(off + j) {
+                                    ix = (ix + 1) & mask;
+                                    continue 'probe;
+                                }
+                            }
+                        }
+                        for j in 0..more.len() {
+                            if *q.add(n0 + j) != *more.get_unchecked(j) {
+                                ix = (ix + 1) & mask;
+                                continue 'probe;
+                            }
+                        }
+                        cnt!(self, vals_found);
+                        cnt!(self, found_tag[V_APP as usize]);
+                        return id;
+                    }
+                }
+                ix = (ix + 1) & mask;
+            }
+            i = ix;
+            self.app_new(head, off, n0, more, fv.vd, i, h32)
+        }
+    }
+    #[inline(never)]
+    fn app_new(&mut self, head: u32, off: usize, n0: usize, more: &[u32], vd0: u32, slot: usize, h32: u32) -> u32 {
+        if self.vals.len() >= (1usize << 31) - 1 {
+            self.cap_abort("values");
+        }
+        if self.sp.len() + n0 + more.len() >= u32::MAX as usize {
+            self.cap_abort("spine words");
+        }
+        let id = self.vals.len() as u32;
+        if id as usize > self.dbg_max {
+            panic!("nm: value limit");
+        }
+        // an extension of the spine that ends the pool shares its arguments
+        let noff = if n0 > 0 && off + n0 == self.sp.len() {
+            off
+        } else {
+            let o = self.sp.len();
+            if n0 > 0 {
+                self.sp.extend_from_within(off..off + n0);
+            }
+            o
+        };
+        self.sp.extend_from_slice(more);
+        let mut vd = vd0;
+        for &a in more {
+            vd = vd.max(self.vals[a as usize].vd);
+        }
+        let n = n0 + more.len();
+        self.vals.push(Val { a: noff as u32, b: more[more.len() - 1], head, vd, unf: 0, tag: V_APP, flags: 0, nargs: n as u16 });
+        self.vm.push(VMemo::default());
+        self.vt.s[slot] = ((h32 as u64) << 32) | id as u64;
+        self.vt.n += 1;
+        cnt!(self, vals_new);
+        cnt!(self, new_tag[V_APP as usize]);
+        id
     }
     /// The spine cut to its first k arguments.
-    pub fn prefix(&self, v: u32, k: u32) -> u32 {
-        let n = self.nargs(v);
-        let mut x = v;
-        for _ in 0..(n - k) {
-            x = self.vals[x as usize].a;
+    pub fn prefix(&mut self, v: u32, k: u32) -> u32 {
+        let x = self.vals[v as usize];
+        if x.tag != V_APP || k >= x.nargs as u32 {
+            return v;
         }
-        x
+        if k == 0 {
+            return x.head;
+        }
+        let args: Vec<u32> = self.sp[x.a as usize..(x.a + k) as usize].to_vec();
+        self.mk_app(x.head, &args)
     }
     pub fn mk_const(&mut self, c: u32, ls: u32) -> u32 {
         self.intern(V_CONST, c, ls, 0)
@@ -2246,7 +2380,19 @@ impl Nm {
     // ------------------------------------------------------------ eval
     /// Thunk creation: no reduction happens here.  Leaves are values; App/Let are
     /// hash-consed thunks (node, trimmed frame); Proj is a projection value on a thunk.
+    #[inline(always)]
     pub fn eval(&mut self, n: u32, env: u32) -> R<u32> {
+        let nd = self.nd[n as usize];
+        if nd.tag == N_BVAR {
+            let v = self.fr_lookup(env, nd.a);
+            if v != 0 {
+                return Ok(v);
+            }
+        }
+        self.eval_c(n, env)
+    }
+    #[inline(never)]
+    pub fn eval_c(&mut self, n: u32, env: u32) -> R<u32> {
         let nd = self.nd[n as usize];
         match nd.tag {
             N_BVAR => {
@@ -2362,7 +2508,7 @@ impl Nm {
             let f2 = self.open(body, f.b, va)?;
             self.eval(body, f2)
         } else {
-            Ok(self.intern(V_APP, vf, va, 0))
+            Ok(self.mk_app(vf, &[va]))
         }
     }
     #[inline]
@@ -2404,14 +2550,7 @@ impl Nm {
         }
         if n <= 16 {
             let mut buf = [0u32; 16];
-            let mut x = old;
-            let mut i = n;
-            while i > 0 {
-                let y = &self.vals[x as usize];
-                i -= 1;
-                buf[i] = y.b;
-                x = y.a;
-            }
+            buf[..n].copy_from_slice(self.app_args(old));
             return self.apply_all(h, &buf[..n]);
         }
         let args = self.args_of(old);
@@ -2448,8 +2587,7 @@ impl Nm {
                 f = self.eval(b, fr)?;
                 i += j;
             } else {
-                f = self.intern(V_APP, f, args[i], 0);
-                i += 1;
+                return Ok(self.mk_app(f, &args[i..]));
             }
         }
         Ok(f)

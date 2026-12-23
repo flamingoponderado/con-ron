@@ -169,42 +169,77 @@ pub struct Fe {
 macro_rules! lit {
     ($s:ident, $q:ident, $l:expr) => {{
         let l: &[u8] = $l;
-        if $s.len() < $q + l.len() || &$s[$q..$q + l.len()] != l {
+        if !lit_eq($s, $q, l) {
             return 0;
         }
         $q += l.len();
     }};
 }
 
+/// The fast recogniser reads at most this many bytes of one line; it is only entered
+/// with that many bytes left in the buffer, so its reads need no bounds checks.
+const SLACK: usize = 320;
+
+/// `s[q..q + l.len()] == l`, eight bytes at a time.  Requires `q + l.len() + 8 <= s.len()`.
+#[inline(always)]
+fn lit_eq(s: &[u8], q: usize, l: &[u8]) -> bool {
+    debug_assert!(q + l.len() + 8 <= s.len());
+    let n = l.len();
+    let mut i = 0usize;
+    let mut diff = 0u64;
+    unsafe {
+        let ps = s.as_ptr().add(q);
+        let pl = l.as_ptr();
+        while i + 8 <= n {
+            let a = std::ptr::read_unaligned(ps.add(i) as *const u64);
+            let b = std::ptr::read_unaligned(pl.add(i) as *const u64);
+            diff |= a ^ b;
+            i += 8;
+        }
+        if i < n {
+            if n >= 8 {
+                let a = std::ptr::read_unaligned(ps.add(n - 8) as *const u64);
+                let b = std::ptr::read_unaligned(pl.add(n - 8) as *const u64);
+                diff |= a ^ b;
+            } else {
+                while i < n {
+                    diff |= (*ps.add(i) ^ *pl.add(i)) as u64;
+                    i += 1;
+                }
+            }
+        }
+    }
+    diff == 0
+}
+
 /// A decimal number of at most 9 digits without a leading zero; `u32::MAX` otherwise.
+/// Requires 10 readable bytes at `s[*q..]`.
 #[inline(always)]
 fn num(s: &[u8], q: &mut usize) -> u32 {
-    let mut i = *q;
-    if i >= s.len() {
-        return u32::MAX;
-    }
-    let d = s[i].wrapping_sub(b'0');
+    debug_assert!(*q + 10 <= s.len());
+    let p = unsafe { s.as_ptr().add(*q) };
+    let at = |i: usize| -> u8 { unsafe { *p.add(i) } };
+    let d = at(0).wrapping_sub(b'0');
     if d > 9 {
         return u32::MAX;
     }
-    i += 1;
     let mut v = d as u32;
-    let start = i;
-    while i < s.len() {
-        let d2 = s[i].wrapping_sub(b'0');
+    let mut i = 1usize;
+    loop {
+        let d2 = at(i).wrapping_sub(b'0');
         if d2 > 9 {
             break;
         }
-        v = v * 10 + d2 as u32;
-        i += 1;
-        if i - start > 8 {
+        if i >= 9 {
             return u32::MAX;
         }
+        v = v * 10 + d2 as u32;
+        i += 1;
     }
-    if d == 0 && i != start {
+    if d == 0 && i != 1 {
         return u32::MAX;
     }
-    *q = i;
+    *q += i;
     v
 }
 
@@ -654,7 +689,7 @@ impl Fe {
     #[inline(always)]
     fn fast(&mut self, b: &[u8], p: usize) -> usize {
         let s = &b[p..];
-        if s.len() < 12 {
+        if s.len() < SLACK {
             return 0;
         }
         let mut q = 0usize;
@@ -738,6 +773,41 @@ impl Fe {
                 }
                 self.add_bvar(k);
             }
+            b'i' if s[3] == b'n' => {
+                lit!(s, q, b"{\"in\":");
+                let i = num!(s, q);
+                if i as usize != self.ncid.len() {
+                    return 0;
+                }
+                let nr = if s[q + 2] == b's' {
+                    lit!(s, q, b",\"str\":{\"pre\":");
+                    let pre = num!(s, q);
+                    lit!(s, q, b",\"str\":\"");
+                    let st = q;
+                    // plain ASCII without escapes, at most 200 bytes
+                    while q - st < 200 {
+                        let c = s[q];
+                        if c < 0x20 || c >= 0x7f || c == b'"' || c == b'\\' {
+                            break;
+                        }
+                        q += 1;
+                    }
+                    let en = q;
+                    lit!(s, q, b"\"}}\n");
+                    scan_records::NameRec::Str(pre as u64, s[st..en].iter().map(|&c| c as u32).collect())
+                } else {
+                    lit!(s, q, b",\"num\":{\"i\":");
+                    let k = num!(s, q);
+                    lit!(s, q, b",\"pre\":");
+                    let pre = num!(s, q);
+                    lit!(s, q, b"}}\n");
+                    scan_records::NameRec::Num(pre as u64, k as u64)
+                };
+                if self.name_line(i as u64, &nr).is_err() {
+                    // the scanner's path reports it
+                    return 0;
+                }
+            }
             b'i' => {
                 lit!(s, q, b"{\"ie\":");
                 let i = num!(s, q);
@@ -786,6 +856,7 @@ impl Fe {
                         }
                         self.add_let(t + base, v + base, bd + base);
                     }
+                    b's' if s[q + 3] == b't' => return 0,
                     b's' => {
                         lit!(s, q, b",\"sort\":");
                         let l = num!(s, q);
@@ -910,6 +981,19 @@ impl Fe {
         Ok(())
     }
     #[inline(never)]
+    fn name_line(&mut self, i: u64, nr: &scan_records::NameRec) -> F<()> {
+        if i > self.ncid.len() as u64 {
+            return bail("name indices are not sequential");
+        }
+        self.thaw();
+        if let Err(e) = export_c::parse_name_entry_d(&self.empty, &mut self.drv.store, &mut self.sd, i, nr) {
+            return Err(perr(e, self.line_no + 1));
+        }
+        self.st.names += 1;
+        self.ncid.push(0);
+        Ok(())
+    }
+    #[inline(never)]
     fn slow(&mut self, b: &[u8], p: usize) -> F<usize> {
         self.st.slow += 1;
         let (r, j) = match scan_scanner::scan_line_fwd(b, p) {
@@ -928,17 +1012,7 @@ impl Fe {
         let line = self.line_no + 1;
         match &r {
             LineRec::Header => {}
-            LineRec::Name(i, nr) => {
-                self.st.names += 1;
-                if *i > self.ncid.len() as u64 {
-                    return bail("name indices are not sequential");
-                }
-                self.thaw();
-                if let Err(e) = export_c::parse_name_entry_d(&self.empty, &mut self.drv.store, &mut self.sd, *i, nr) {
-                    return Err(perr(e, line));
-                }
-                self.ncid.push(0);
-            }
+            LineRec::Name(i, nr) => self.name_line(*i, nr)?,
             LineRec::Level(i, lr) => {
                 self.st.levels += 1;
                 if *i > self.lvl.len() as u64 {

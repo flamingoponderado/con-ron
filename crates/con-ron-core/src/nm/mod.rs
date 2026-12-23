@@ -545,7 +545,7 @@ impl Nm {
             sw_kty: envb("NM_KTY", true),
             pos: Tab64::new(12),
             syn_budget: 0,
-            syn_limit: std::env::var("NM_SYN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(256),
+            syn_limit: std::env::var("NM_SYN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
             conv_depth: 0,
             pi_depth: 0,
             fc: Vec::new(),

@@ -137,6 +137,8 @@ pub struct Fe {
     line_no: u64,
     // classification
     special: HashSet<u32>,
+    /// names the pinned terms mention: given to the old code as soon as they are declared
+    eager: HashSet<u32>,
     // nm -> con-ron
     conv: HashMap<u32, u32>,
     lconv: HashMap<u32, u32>,
@@ -157,6 +159,9 @@ pub struct Fe {
     pick: Vec<bool>,
     n_picked: u64,
     n_decl: u64,
+    d_ind: u32,
+    d_other: u32,
+    d_miss: u32,
     pub st: Stat,
 }
 
@@ -439,6 +444,34 @@ impl Fe {
         } else {
             self.bad.insert(n);
         }
+        r
+    }
+    /// The node has a loose bound variable.  The stored range saturates at 65535
+    /// ("65535 or more"); only then is the exact range computed, by a walk.
+    fn loose(&self, n: u32) -> bool {
+        let r = self.m().nd[n as usize].rng;
+        if r != 65535 {
+            return r != 0;
+        }
+        self.exact_rng(n, &mut HashMap::new()) != 0
+    }
+    fn exact_rng(&self, n: u32, memo: &mut HashMap<u32, u64>) -> u64 {
+        let nd = self.m().nd[n as usize];
+        if nd.rng != 65535 {
+            return nd.rng as u64;
+        }
+        if let Some(&r) = memo.get(&n) {
+            return r;
+        }
+        let r = match nd.tag {
+            N_BVAR => nd.a as u64 + 1,
+            N_APP => self.exact_rng(nd.a, memo).max(self.exact_rng(nd.b, memo)),
+            N_LAM | N_PI => self.exact_rng(nd.a, memo).max(self.exact_rng(nd.b, memo).saturating_sub(1)),
+            N_LET => self.exact_rng(nd.a, memo).max(self.exact_rng(nd.b, memo)).max(self.exact_rng(nd.c, memo).saturating_sub(1)),
+            N_PROJ => self.exact_rng(nd.b, memo),
+            _ => 0,
+        };
+        memo.insert(n, r);
         r
     }
     fn mentions(&self, n: u32, seen: &mut HashSet<u32>, f: &dyn Fn(&Node) -> bool) -> bool {
@@ -1017,7 +1050,7 @@ impl Fe {
         }
         let m = self.m();
         // 4. no loose bound variable in the type (free variables do not exist in an export)
-        if m.nd[ty as usize].rng != 0 {
+        if m.nd[ty as usize].rng != 0 && self.loose(ty) {
             return Err(inv(&M_LOOSE_TYPE));
         }
         // 5. the type's level parameters are declared
@@ -1047,7 +1080,7 @@ impl Fe {
         let t2 = instr_now();
         self.st.i_nm += t2 - t1;
         // 9. the value: no loose bound variable, level parameters declared, constants declared
-        if m.nd[vl as usize].rng != 0 {
+        if m.nd[vl as usize].rng != 0 && self.loose(vl) {
             return Err(inv(&M_LOOSE_VALUE));
         }
         if !self.pset_within(vl, lps) {
@@ -1091,6 +1124,11 @@ impl Fe {
         ci.pi_arity = ar;
         ci.res_sort = res_sort;
         ci.kind = kind;
+        if self.eager.contains(&w) {
+            if self.convert_const(c, u32::MAX).is_err() {
+                return Err(internal("nm-fe: eager conversion"));
+            }
+        }
         self.st.i_fd += instr_now() - t4;
         Ok(())
     }
@@ -1184,7 +1222,7 @@ impl Fe {
         Ok(h)
     }
     /// Give the old code's environment a constant nm checked (its own terms only).
-    fn convert_const(&mut self, c: u32) -> F<()> {
+    fn convert_const(&mut self, c: u32, depth: u32) -> F<()> {
         let m = self.m();
         let ci = &m.cinfo[c as usize];
         if ci.conv || ci.old || ci.kind == K_NONE {
@@ -1213,12 +1251,16 @@ impl Fe {
             }
             _ => return bail("convert: kind"),
         };
+        let more: Vec<u32> = if depth > 0 { self.pend[np..].to_vec() } else { Vec::new() };
         self.pend.truncate(np);
         let ix = self.ix.take().unwrap();
         self.ix = Some(insert_consts(ix, vec![info], 0));
         m.cinfo[c as usize].conv = true;
         self.lits_dirty = true;
         self.st.conv_consts += 1;
+        for d in more {
+            self.convert_const(d, depth - 1)?;
+        }
         Ok(())
     }
     fn consts_of(&self, n: u32, seen: &mut HashSet<u32>, out: &mut Vec<u32>) {
@@ -1363,13 +1405,15 @@ impl Fe {
         // a name nm already holds must be seen by the old code (duplicate declaration)
         for w in names.iter() {
             if let Some(&c) = self.m().cmap.get(w) {
-                self.convert_const(c)?;
+                self.convert_const(c, 0)?;
             }
         }
         // the constants the record mentions
         let direct = std::mem::take(&mut self.pend);
+        let is_ind = matches!(decl, IDeclaration::IndDecl(_, _));
+        let d0 = if is_ind { self.d_ind } else { self.d_other };
         for c in direct {
-            self.convert_const(c)?;
+            self.convert_const(c, d0)?;
         }
         self.pend.clear();
         // the check, again while it asks for a constant nm holds
@@ -1390,8 +1434,14 @@ impl Fe {
                 break r;
             }
             self.st.old_retries += 1;
+            if std::env::var_os("NM_FE_TRACE").is_some() {
+                let ns: Vec<String> = want.iter().map(|&c| self.render(m.cinfo[c as usize].name).iter().filter_map(|&x| char::from_u32(x)).collect()).collect();
+                let me: String = self.render(lname).iter().filter_map(|&x| char::from_u32(x)).collect();
+                eprintln!("NMFE retry {} {}: {}", label, me, ns.join(" "));
+            }
+            let d1 = if is_ind { self.d_miss } else { self.d_other };
             for c in want {
-                self.convert_const(c)?;
+                self.convert_const(c, d1)?;
             }
         };
         if let Err(e) = r {
@@ -1544,6 +1594,10 @@ pub fn run<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> Option<u8> {
     }
 }
 
+fn envu(k: &str, d: u32) -> u32 {
+    std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(d)
+}
+
 fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
     let m = nm();
     if !m.on {
@@ -1590,6 +1644,13 @@ fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
         }
         pnames.push(ns);
     }
+    let mut eager: HashSet<u32> = HashSet::new();
+    for r in drv.store.pers.consts.rows.iter() {
+        eager.insert(r.0.n.word);
+    }
+    for r in drv.store.pers.projs.rows.iter() {
+        eager.insert(r.0.n.word);
+    }
     let wk = checker::worker_state(&drv.pins);
     let rt: usize = std::env::var("NM_FE_RT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 21);
     m.fe_mode = true;
@@ -1619,6 +1680,7 @@ fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
         base: rt as u32,
         line_no: 0,
         special,
+        eager,
         conv: HashMap::new(),
         lconv: HashMap::new(),
         pend: Vec::new(),
@@ -1635,6 +1697,9 @@ fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
         pick: vec![false; np],
         n_picked: 0,
         n_decl: 0,
+        d_ind: envu("NM_FE_DIND", 0),
+        d_other: envu("NM_FE_DOTHER", u32::MAX),
+        d_miss: envu("NM_FE_DMISS", 2),
         st: Stat::default(),
     });
     fe.pset_map.insert(Vec::new(), 0);

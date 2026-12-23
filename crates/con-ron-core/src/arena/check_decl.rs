@@ -141,6 +141,7 @@ pub fn check_decl_kind(
         }
     }
     let ev0 = crate::nm::hook::ev_snap();
+    let x0 = crate::nm::hook::xsnap();
     let t0 = crate::nm::hook::kind_begin();
     let r = match d {
         IDeclaration::DefnDecl(cv, value, hint) => {
@@ -163,6 +164,10 @@ pub fn check_decl_kind(
             if let Ok(x) = crate::arena::monad::read_name(pers, st, n) {
                 let sname: String = crate::kernel::name::render(&x).iter().filter_map(|&c| char::from_u32(c)).collect();
                 let ev1 = crate::nm::hook::ev_snap();
+                if dt > 50_000_000 {
+                    let x1 = crate::nm::hook::xsnap();
+                    eprintln!("NMX {} {} {} {} {}", dt, x1[0] - x0[0], x1[1] - x0[1], x1[2] - x0[2], sname);
+                }
                 eprintln!(
                     "NMB {} {} {} {} {} {} {} {} {} {}",
                     k, dt, ev1[0] - ev0[0], ev1[1] - ev0[1], ev1[2] - ev0[2], ev1[3] - ev0[3], ev1[4] - ev0[4], ev1[5] - ev0[5], ev1[6] - ev0[6], sname

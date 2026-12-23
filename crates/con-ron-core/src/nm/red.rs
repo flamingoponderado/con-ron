@@ -251,9 +251,19 @@ impl Nm {
                 }
             }
         }
+        self.burn()?;
         self.c.delta += 1;
         if unsafe { super::hook::WATCH } {
-            *self.whist.entry((0, hv.a)).or_insert(0) += 1;
+            let e = self.whist.entry((0, hv.a)).or_insert(0);
+            *e += 1;
+            let k = *e;
+            if (k == 5 || k == 500) && std::env::var("NM_WCONST").map(|w| w == self.cname(hv.a)).unwrap_or(false) {
+                let bt = format!("{}", std::backtrace::Backtrace::force_capture());
+                for l in bt.lines().filter(|l| l.contains("nm::") && !l.contains("unfold")).take(14) {
+                    eprintln!("NWB {}", l.trim());
+                }
+                eprintln!("NWB --");
+            }
         }
         let mut body = hv.unf;
         if body == 0 {
@@ -351,6 +361,37 @@ impl Nm {
     fn raw_nat_is_none(&self, w: u32) -> bool {
         let v = &self.vals[w as usize];
         !(v.tag == V_NAT || v.tag == V_BIG || (v.tag == V_CONST && v.a == self.p.nat_zero && v.b == 0))
+    }
+
+    /// One unit of a probe's step budget (no-op outside probes).
+    #[inline]
+    pub fn burn(&mut self) -> R<()> {
+        if self.fuel != u64::MAX {
+            if self.fuel == 0 {
+                self.probe_out = true;
+                return Err(internal("probe budget"));
+            }
+            self.fuel -= 1;
+        }
+        Ok(())
+    }
+
+    /// `reduce_nat` on a possibly open term: the operands are read under a step budget; running out means "no".
+    pub fn reduce_nat_probe(&mut self, e: u32) -> R<Option<u32>> {
+        if self.fuel != u64::MAX {
+            return self.reduce_nat(e);
+        }
+        self.fuel = self.sw_natopen;
+        let r = self.reduce_nat(e);
+        self.fuel = u64::MAX;
+        match r {
+            Err(_) if self.probe_out => {
+                self.probe_out = false;
+                self.c.probe_out += 1;
+                Ok(None)
+            }
+            r => r,
+        }
     }
 
     /// reduceNat: `Nat.succ` on a literal, the binary operations, the two ByteArray readers.
@@ -453,9 +494,20 @@ impl Nm {
                 return Ok(Some(self.bool_const(x <= y)));
             }
         }
+        let i0 = super::hook::instr_now();
         let n1 = self.raw_nat(wa).unwrap();
         let n2 = self.raw_nat(wb).unwrap();
-        Ok(Some(self.nat_op(op, &n1, &n2)?))
+        let r = self.nat_op(op, &n1, &n2);
+        let di = super::hook::instr_now() - i0;
+        self.c.i_natbig += di;
+        self.c.n_natbig += 1;
+        self.c.n_natopk[op & 15] += 1;
+        self.c.i_natopk[op & 15] += di;
+        let ml = n1.limbs.len().max(n2.limbs.len()) as u64;
+        if ml > self.c.l_natopk[op & 15] {
+            self.c.l_natopk[op & 15] = ml;
+        }
+        Ok(Some(r?))
     }
 
     // ------------------------------------------------------------ projections
@@ -760,9 +812,6 @@ impl Nm {
         self.tdepth += 1;
         if self.sw_trace > 0 {
             eprintln!("NMT{:w$}major {}", "", self.show(me, self.sw_trace), w = self.tdepth);
-            if self.tdepth > 12 {
-                panic!("nm: deep");
-            }
         }
         let m0 = self.whnf(me);
         self.tdepth -= 1;
@@ -841,6 +890,7 @@ impl Nm {
         let h = self.head_of(v);
         let hv = self.vals[h as usize];
         let rec = hv.a;
+        self.burn()?;
         if unsafe { super::hook::WATCH } {
             *self.whist.entry((1, rec)).or_insert(0) += 1;
         }

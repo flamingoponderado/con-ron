@@ -117,6 +117,10 @@ fn handled(st: &mut AState, cv: &IConstantVal) -> bool {
 }
 
 /// vals, frames, beta, delta, conv calls, node inferences, top-level argument conversions
+pub fn xsnap() -> [u64; 3] {
+    let c = &nm().c;
+    unsafe { [NM_I, c.i_natbig, c.n_natbig] }
+}
 pub fn ev_snap() -> [u64; 7] {
     let c = &nm().c;
     [c.vals_new, c.fr_new, c.beta, c.delta, c.conv_calls, c.ty_miss, c.n_conv_top]
@@ -295,6 +299,13 @@ pub fn report() {
     e("i_conv_top", c.i_conv);
     e("n_conv_top", c.n_conv_top);
     e("i_isproof", c.i_isproof);
+    e("i_natbig", c.i_natbig);
+    e("n_natbig", c.n_natbig);
+    for k in 0..16 {
+        if c.n_natopk[k] != 0 {
+            eprintln!("NM natop{:<2} n={} instr={} maxlimbs={}", k, c.n_natopk[k], c.i_natopk[k], c.l_natopk[k]);
+        }
+    }
     e("syn_try", c.syn_try);
     e("syn_ok", c.syn_ok);
     e("syn_giveup", c.syn_giveup);
@@ -308,6 +319,7 @@ pub fn report() {
     let tn = ["-", "sort", "nat", "big", "str", "bytes", "const", "var", "lam", "pi", "lamty", "app", "proj", "thunk", "-", "-"];
     for k in 1..14 {
         eprintln!("NM new_{:<14} {}", tn[k], c.new_tag[k]);
+        eprintln!("NM found_{:<12} {}", tn[k], c.found_tag[k]);
     }
     e("ev_hit", c.ev_hit);
     e("ev_miss", c.ev_miss);

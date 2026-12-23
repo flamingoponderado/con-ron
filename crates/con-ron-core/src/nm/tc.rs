@@ -1007,6 +1007,23 @@ impl Nm {
         }
         self.args_conv_fwd(a, b, af)
     }
+    /// Same-head congruence under a step budget; running out of budget means "undecided" (false).
+    fn args_conv_probe(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        if self.fuel != u64::MAX {
+            return self.args_conv(a, b, fl, self.sw_prev);
+        }
+        self.fuel = self.sw_abbrev;
+        let r = self.args_conv(a, b, fl, self.sw_prev);
+        self.fuel = u64::MAX;
+        match r {
+            Err(_) if self.probe_out => {
+                self.probe_out = false;
+                self.c.probe_out += 1;
+                Ok(false)
+            }
+            r => r,
+        }
+    }
     fn args_conv_fwd(&mut self, x: u32, y: u32, af: u8) -> R<bool> {
         let (vx, vy) = (self.vals[x as usize], self.vals[y as usize]);
         if vx.tag != V_APP || x == y {
@@ -1092,9 +1109,52 @@ impl Nm {
                     }
                     continue;
                 }
+            } else if self.sw_natopen != 0 {
+                // one side open: a closed side is computed as usual; an open side is read under a step budget,
+                // and only against a numeral
+                let (ca, cb) = (self.vals[a as usize].vd == 0, self.vals[b as usize].vd == 0);
+                let ra = if ca {
+                    self.reduce_nat(a)?
+                } else if Self::is_lit_tag(tb) {
+                    self.reduce_nat_probe(a)?
+                } else {
+                    None
+                };
+                if let Some(a2) = ra {
+                    a = self.whnf_core(a2, true)?;
+                    if self.uf_eq(a, b) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                let rb = if cb {
+                    self.reduce_nat(b)?
+                } else if Self::is_lit_tag(ta) {
+                    self.reduce_nat_probe(b)?
+                } else {
+                    None
+                };
+                if let Some(b2) = rb {
+                    b = self.whnf_core(b2, true)?;
+                    if self.uf_eq(a, b) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
             }
             let ua = self.unfoldable(a)?;
             let ub = self.unfoldable(b)?;
+            if unsafe { super::hook::WATCH } {
+                if let Ok(w) = std::env::var("NM_WCONST") {
+                    let ha = self.vals[self.head_of(a) as usize];
+                    let hb = self.vals[self.head_of(b) as usize];
+                    let na = if ha.tag == V_CONST { self.cname(ha.a) } else { format!("tag{}", ha.tag) };
+                    let nb = if hb.tag == V_CONST { self.cname(hb.a) } else { format!("tag{}", hb.tag) };
+                    if na == w || nb == w {
+                        eprintln!("NWL {} {} | {:?} {:?} | {}  =?=  {}", na, nb, ua, ub, self.show(a, 5), self.show(b, 5));
+                    }
+                }
+            }
             match (ua, ub) {
                 (None, None) => break,
                 (Some(_), None) => {
@@ -1121,16 +1181,25 @@ impl Nm {
                         let x = self.unfold(b)?.unwrap();
                         b = self.whnf_core(x, true)?;
                     } else {
-                        if ca == cb && reg && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
+                        if ca == cb && (reg || self.sw_abbrev != 0) && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
                             let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
                             if self.spf.get(key) == 0 {
                                 self.c.conv_spine += 1;
                                 let (la, lb) = (self.vals[self.head_of(a) as usize].b, self.vals[self.head_of(b) as usize].b);
-                                if self.lvs_eq(la, lb) && self.args_conv(a, b, fl, true)? {
+                                if self.lvs_eq(la, lb) && (if reg { self.args_conv(a, b, fl, self.sw_rrev)? } else { self.args_conv_probe(a, b, fl)? }) {
                                     self.c.conv_spine_ok += 1;
                                     return Ok(true);
                                 }
                                 self.spf.put(key, 1);
+                                if unsafe { super::hook::WATCH } && std::env::var("NM_WARGS").is_ok() {
+                                    let (xa, xb) = (self.args_of(a), self.args_of(b));
+                                    for i in 0..xa.len() {
+                                        let r = xa[i] == xb[i] || self.conv_t(xa[i], xb[i], 0)?;
+                                        if !r {
+                                            eprintln!("NWA {} arg{} FAIL {}  =/=  {}", self.cname(ca), i, self.show(xa[i], 7), self.show(xb[i], 7));
+                                        }
+                                    }
+                                }
                             }
                         }
                         let x = self.unfold(a)?.unwrap();

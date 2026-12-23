@@ -382,6 +382,7 @@ pub struct Cnt {
     pub iota_cert: u64,
     pub proj: u64,
     pub natop: u64,
+    pub probe_out: u64,
     pub whnf_calls: u64,
     pub whnf_hit: u64,
     pub wcc_calls: u64,
@@ -417,6 +418,7 @@ pub struct Cnt {
     pub sum_fw: u64,
     pub xchk: u64,
     pub new_tag: [u64; 16],
+    pub found_tag: [u64; 16],
     pub frc_hit: u64,
     pub delta_hit: u64,
     pub ev_hit: u64,
@@ -429,6 +431,11 @@ pub struct Cnt {
     pub i_conv: u64,
     pub n_conv_top: u64,
     pub i_isproof: u64,
+    pub i_natbig: u64,
+    pub n_natbig: u64,
+    pub n_natopk: [u64; 16],
+    pub i_natopk: [u64; 16],
+    pub l_natopk: [u64; 16],
     pub fr_words: u64,
     pub fr_probe: u64,
     pub v_probe: u64,
@@ -462,6 +469,12 @@ pub struct Nm {
     pub whist: HashMap<(u8, u32), u64>,
     pub frc: Vec<(u32, u32, u64, u32, u32)>,
     pub sw_frc: bool,
+    pub sw_natopen: u64,
+    pub sw_abbrev: u64,
+    pub sw_prev: bool,
+    pub sw_rrev: bool,
+    pub fuel: u64,
+    pub probe_out: bool,
     pub sw_red: bool,
     pub sw_kty: bool,
     pub pos: Tab64,
@@ -572,6 +585,12 @@ impl Nm {
             whist: HashMap::new(),
             frc: vec![(0, 0, 0, 0, 0); 1 << 16],
             sw_frc: envb("NM_FRC", true),
+            sw_natopen: std::env::var("NM_NATOPEN").ok().and_then(|x| x.parse().ok()).unwrap_or(256),
+            fuel: u64::MAX,
+            sw_rrev: envb("NM_RREV", false),
+            sw_prev: envb("NM_PREV", false),
+            sw_abbrev: std::env::var("NM_ABBREV").ok().and_then(|x| x.parse().ok()).unwrap_or(256),
+            probe_out: false,
             sw_red: envb("NM_RED", true),
             sw_strict: std::env::var("NM_STRICT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
             sw_kty: envb("NM_KTY", true),
@@ -1766,6 +1785,7 @@ impl Nm {
                 let v = unsafe { self.vals.get_unchecked(id as usize) };
                 if v.tag == tag && v.a == a && v.b == b && (tag != V_PROJ || v.head == k) {
                     self.c.vals_found += 1;
+                    self.c.found_tag[(tag & 15) as usize] += 1;
                     return id;
                 }
             }

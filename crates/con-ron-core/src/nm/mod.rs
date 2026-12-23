@@ -104,7 +104,7 @@ impl Tab64 {
         if self.n == 0 {
             return;
         }
-        if self.bits > self.init_bits {
+        if self.bits > 24 {
             self.bits = self.init_bits;
             self.s = vec![(0, 0); 1usize << self.bits];
         } else {
@@ -151,7 +151,7 @@ impl ITab {
         if self.n == 0 {
             return;
         }
-        if self.bits > self.init_bits {
+        if self.bits > 25 {
             self.bits = self.init_bits;
             self.s = vec![0; 1usize << self.bits];
         } else {
@@ -408,6 +408,9 @@ pub struct Cnt {
     pub sum_vals: u64,
     pub sum_fw: u64,
     pub xchk: u64,
+    pub fr_words: u64,
+    pub fr_probe: u64,
+    pub v_probe: u64,
     pub substs: u64,
     pub subst_nodes: u64,
     pub same_try: u64,
@@ -1389,38 +1392,47 @@ impl Nm {
     }
 
     fn fr_intern(&mut self, inst: u32, m: u64, far: u32, buf: &[u32]) -> u32 {
-        let mut h = h3(inst as u64, m, far as u64);
-        let mut vd = if far == 0 { 0 } else { self.fc[far as usize + 4] };
+        let mut h = (m ^ ((inst as u64) << 32) ^ (far as u64)).wrapping_mul(0x9E3779B97F4A7C15);
         for &v in buf {
-            h = h3(h, v as u64, 0x51);
-            vd = vd.max(self.vals[v as usize].vd);
+            h = (h.rotate_left(23) ^ v as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
         }
+        h ^= h >> 29;
+        h = h.wrapping_mul(0x165667B19E3779F9);
         let h32 = (h >> 32) as u32;
         self.ft.reserve1();
         let mask = self.ft.s.len() - 1;
         let mut i = (h32 >> (32 - self.ft.bits)) as usize;
         let n = buf.len();
         loop {
-            let s = self.ft.s[i];
+            let s = unsafe { *self.ft.s.get_unchecked(i) };
             if s == 0 {
                 break;
             }
             if (s >> 32) as u32 == h32 {
                 let o = (s as u32) as usize;
-                if self.fw[o] == inst
-                    && self.fw[o + 5] == n as u32
-                    && self.fw[o + 4] == far
-                    && self.fw[o + 2] == m as u32
-                    && self.fw[o + 3] == (m >> 32) as u32
-                    && self.fw[o + FH..o + FH + n] == *buf
-                {
-                    self.c.fr_found += 1;
-                    return o as u32;
+                let fw = &self.fw;
+                if fw[o] == inst && fw[o + 5] == n as u32 && fw[o + 4] == far && fw[o + 2] == m as u32 && fw[o + 3] == (m >> 32) as u32 {
+                    let mut same = true;
+                    for k in 0..n {
+                        if unsafe { *fw.get_unchecked(o + FH + k) } != buf[k] {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if same {
+                        self.c.fr_found += 1;
+                        return o as u32;
+                    }
                 }
             }
             i = (i + 1) & mask;
         }
+        let mut vd = if far == 0 { 0 } else { self.fc[far as usize + 4] };
+        for &v in buf {
+            vd = vd.max(self.vals[v as usize].vd);
+        }
         let o = self.fw.len();
+        self.fw.reserve(FH + n);
         self.fw.extend_from_slice(&[inst, vd, m as u32, (m >> 32) as u32, far, n as u32]);
         self.fw.extend_from_slice(buf);
         self.ft.s[i] = ((h32 as u64) << 32) | o as u64;
@@ -1626,7 +1638,10 @@ impl Nm {
     // ------------------------------------------------------------ values
     #[inline]
     pub fn intern(&mut self, tag: u8, a: u32, b: u32, k: u32) -> u32 {
-        let h = h3(tag as u64 | ((k as u64) << 8), a as u64, b as u64);
+        let mut h = (((a as u64) << 32) | b as u64).wrapping_mul(0x9E3779B97F4A7C15);
+        h = (h.rotate_left(27) ^ (tag as u64 | ((k as u64) << 8))).wrapping_mul(0xC2B2AE3D27D4EB4F);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0x165667B19E3779F9);
         let h32 = (h >> 32) as u32;
         self.vt.reserve1();
         let mask = self.vt.s.len() - 1;
@@ -1842,8 +1857,7 @@ impl Nm {
     /// the argument stays a thunk.
     pub fn apply(&mut self, vf: u32, va: u32) -> R<u32> {
         let mut vf = vf;
-        let t = self.tag(vf);
-        if t == V_THUNK || t == V_APP || t == V_PROJ {
+        if self.tag(vf) == V_THUNK {
             vf = self.whnf_core(vf, true)?;
         }
         let f = self.vals[vf as usize];
@@ -1855,6 +1869,15 @@ impl Nm {
         } else {
             Ok(self.intern(V_APP, vf, va, 0))
         }
+    }
+    /// `h` applied to the arguments of the spine `old` (no allocation).
+    pub fn reapply_go(&mut self, h: u32, old: u32) -> R<u32> {
+        let o = self.vals[old as usize];
+        if o.tag != V_APP {
+            return Ok(h);
+        }
+        let f = self.reapply_go(h, o.a)?;
+        self.apply(f, o.b)
     }
     pub fn apply_all(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
         for &a in args {

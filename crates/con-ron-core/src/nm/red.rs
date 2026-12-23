@@ -87,18 +87,7 @@ impl Nm {
                 self.c.force += 1;
                 let nd = self.nd[v.a as usize];
                 if nd.tag == N_APP {
-                    let mut args: Vec<u32> = Vec::new();
-                    let mut h = v.a;
-                    while self.nd[h as usize].tag == N_APP {
-                        args.push(self.nd[h as usize].b);
-                        h = self.nd[h as usize].a;
-                    }
-                    let mut f = self.eval(h, v.b)?;
-                    for &a in args.iter().rev() {
-                        let va = self.eval(a, v.b)?;
-                        f = self.apply(f, va)?;
-                    }
-                    Ok(Some(f))
+                    Ok(Some(self.force_app(v.a, v.b)?))
                 } else {
                     self.c.zeta += 1;
                     let vv = self.eval(nd.b, v.b)?;
@@ -142,12 +131,18 @@ impl Nm {
     }
 
     /// Apply the arguments of the spine `old` to the new head `h`.
+    #[inline]
     pub fn reapply(&mut self, h: u32, old: u32) -> R<u32> {
-        if self.tag(old) != V_APP {
-            return Ok(h);
+        self.reapply_go(h, old)
+    }
+    fn force_app(&mut self, n: u32, fr: u32) -> R<u32> {
+        let nd = self.nd[n as usize];
+        if nd.tag != N_APP {
+            return self.eval(n, fr);
         }
-        let args = self.args_of(old);
-        self.apply_all(h, &args)
+        let f = self.force_app(nd.a, fr)?;
+        let va = self.eval(nd.b, fr)?;
+        self.apply(f, va)
     }
 
     /// Full weak-head normal form (whnf-core, Nat literal acceleration, delta).

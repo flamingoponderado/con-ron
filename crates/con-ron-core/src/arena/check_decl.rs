@@ -122,7 +122,18 @@ pub fn check_decl_kind(
     fe: IFEnv,
     d: &IDeclaration,
 ) -> Result<IFEnv, CheckError> {
-    match d {
+    let k: usize = match d {
+        IDeclaration::DefnDecl(cv, _, _) => {
+            if matches!(crate::arena::core::nat_op_name(st, &cv.name), Ok(true)) { 1 } else { 0 }
+        }
+        IDeclaration::ThmDecl(_, _) => 2,
+        IDeclaration::OpaqueDecl(_, _) => 3,
+        IDeclaration::AxiomDecl(_) => 4,
+        IDeclaration::IndDecl(_, _) => 5,
+        IDeclaration::QuotDecl(_, _) => 6,
+    };
+    let t0 = crate::nm::hook::kind_begin();
+    let r = match d {
         IDeclaration::DefnDecl(cv, value, hint) => {
             check_defn_decl(pers, st, mode, pins, fe, cv, value, hint)
         }
@@ -131,7 +142,21 @@ pub fn check_decl_kind(
         IDeclaration::AxiomDecl(cv) => check_axiom_decl(pers, st, mode, fe, cv),
         IDeclaration::IndDecl(block, n_p) => check_ind_decl(pers, st, mode, fe, block, *n_p),
         IDeclaration::QuotDecl(k, cv) => check_quot_record(pers, st, fe, k, cv),
+    };
+    let dt = crate::nm::hook::kind_end(k, t0);
+    if dt > crate::nm::hook::big_threshold() {
+        let nm: Option<&NIdx> = match d {
+            IDeclaration::DefnDecl(cv, _, _) | IDeclaration::ThmDecl(cv, _) | IDeclaration::OpaqueDecl(cv, _) | IDeclaration::AxiomDecl(cv) => Some(&cv.name),
+            _ => None,
+        };
+        if let Some(n) = nm {
+            if let Ok(x) = crate::arena::monad::read_name(pers, st, n) {
+                let sname: String = crate::kernel::name::render(&x).iter().filter_map(|&c| char::from_u32(c)).collect();
+                eprintln!("NMB {} {} {}", k, dt, sname);
+            }
+        }
     }
+    r
 }
 
 /// con-leche: ConLeche/Kernel/CheckDecl.lean:192-205 checkDecl

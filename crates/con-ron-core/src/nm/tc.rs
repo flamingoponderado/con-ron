@@ -226,36 +226,32 @@ impl Nm {
     }
 
     fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
-        let mut args: Vec<u32> = Vec::new();
-        let mut h = n;
-        while self.nd[h as usize].tag == N_APP {
-            args.push(self.nd[h as usize].b);
-            h = self.nd[h as usize].a;
+        let nd = self.nd[n as usize];
+        if nd.tag != N_APP {
+            return self.infer(n, f, full);
         }
-        let mut ft = self.infer(h, f, full)?;
-        for &a in args.iter().rev() {
-            let w = self.ensure_pi(ft)?;
-            if full {
-                let ta = self.infer(a, f, true)?;
-                let d = self.pi_dom(w)?;
-                if ta != d {
-                    let saved = self.eager;
-                    if self.is_eager_node(a) {
-                        self.eager = true;
-                    }
-                    let r = self.conv_ty(ta, d);
-                    self.eager = saved;
-                    if !r? {
-                        return Err(inv(&M_APP_MISMATCH));
-                    }
+        let ft = self.infer_app(nd.a, f, full)?;
+        let a = nd.b;
+        let w = self.ensure_pi(ft)?;
+        if full {
+            let ta = self.infer(a, f, true)?;
+            let d = self.pi_dom(w)?;
+            if ta != d {
+                let saved = self.eager;
+                if self.is_eager_node(a) {
+                    self.eager = true;
+                }
+                let r = self.conv_ty(ta, d);
+                self.eager = saved;
+                if !r? {
+                    return Err(inv(&M_APP_MISMATCH));
                 }
             }
-            let wv = self.vals[w as usize];
-            let body = self.nd[wv.a as usize].b;
-            let va = if self.nmask[body as usize] & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
-            ft = self.pi_cod(w, va)?;
         }
-        Ok(ft)
+        let wv = self.vals[w as usize];
+        let body = self.nd[wv.a as usize].b;
+        let va = if self.nmask[body as usize] & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
+        self.pi_cod(w, va)
     }
 
     /// The `.proj` clause: `tp` is the subject's type.
@@ -463,7 +459,248 @@ impl Nm {
         Ok(t)
     }
 
-    /// Stored-data reader: 1 = certainly a proof, 2 = certainly not, 0 = unknown.
+    // ---- stored-data readers (con-leche PropRead): 1 = a proof, 2 = not a proof, 0 = unknown
+    fn zclass(&self, l: u32) -> u8 {
+        match self.zeroness(l) {
+            None => 2,
+            Some(ps) => {
+                if ps.is_empty() {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+    /// The class of the members of `I.{ls} a_1 .. a_n` (a type former applied to n arguments).
+    fn head_type_class(&mut self, i: u32, ls: u32, n: u32) -> R<u8> {
+        if self.kind(i)? == K_NONE {
+            return Ok(0);
+        }
+        let (ty, lps, nlps, ar, rs) = {
+            let ci = &self.cinfo[i as usize];
+            (ci.ty, ci.lps, ci.nlps, ci.pi_arity, ci.res_sort)
+        };
+        if self.ll_len(ls) != nlps || n > ar {
+            return Ok(0);
+        }
+        let u = if n == ar {
+            if rs == NONE32 {
+                return Ok(0);
+            }
+            rs
+        } else {
+            let mut t = ty;
+            for _ in 0..n {
+                t = self.nd[t as usize].b;
+            }
+            if self.nd[t as usize].tag != N_SORT {
+                return Ok(0);
+            }
+            self.nd[t as usize].a
+        };
+        let inst = self.inst_mk(lps, ls);
+        let l = self.linst(u, inst);
+        Ok(self.zclass(l))
+    }
+    /// The class of the members of the type `t` (a node under level instance `inst`);
+    /// bound variables below `d` are the telescope `root`'s, the rest are read in `fr` (0: none).
+    fn type_class_node(&mut self, root: u32, mut t: u32, inst: u32, fr: u32) -> R<u8> {
+        let mut d = 0u32;
+        while self.nd[t as usize].tag == N_PI {
+            t = self.nd[t as usize].b;
+            d += 1;
+        }
+        if self.nd[t as usize].tag == N_SORT {
+            return Ok(2);
+        }
+        let mut n = 0u32;
+        let mut h = t;
+        while self.nd[h as usize].tag == N_APP {
+            h = self.nd[h as usize].a;
+            n += 1;
+        }
+        let hn = self.nd[h as usize];
+        match hn.tag {
+            N_CONST => {
+                let ls = self.lsinst(hn.b, inst);
+                self.head_type_class(hn.a, ls, n)
+            }
+            N_BVAR => {
+                if hn.a < d {
+                    // the binder's domain, n binders peeled, must end in a sort
+                    let mut r = root;
+                    for _ in 0..(d - 1 - hn.a) {
+                        r = self.nd[r as usize].b;
+                    }
+                    let mut dm = self.nd[r as usize].a;
+                    for _ in 0..n {
+                        if self.nd[dm as usize].tag != N_PI {
+                            return Ok(0);
+                        }
+                        dm = self.nd[dm as usize].b;
+                    }
+                    if self.nd[dm as usize].tag != N_SORT {
+                        return Ok(0);
+                    }
+                    let l = self.linst(self.nd[dm as usize].a, inst);
+                    Ok(self.zclass(l))
+                } else if fr != 0 {
+                    let v = self.fr_lookup(fr, hn.a - d);
+                    if v == 0 {
+                        return Ok(0);
+                    }
+                    self.applied_type_class(v, n)
+                } else {
+                    Ok(0)
+                }
+            }
+            _ => Ok(0),
+        }
+    }
+    /// The class of the members of `v a_1 .. a_n`, `v` a value that is a type former.
+    fn applied_type_class(&mut self, v: u32, n: u32) -> R<u8> {
+        let x = self.vals[v as usize];
+        match x.tag {
+            V_CONST => self.head_type_class(x.a, x.b, n),
+            V_APP => {
+                let h = self.vals[x.head as usize];
+                match h.tag {
+                    V_CONST => self.head_type_class(h.a, h.b, n + x.nargs as u32),
+                    V_VAR => self.var_applied_class(h.b, n + x.nargs as u32),
+                    _ => Ok(0),
+                }
+            }
+            V_VAR => self.var_applied_class(x.b, n),
+            V_SORT if n == 0 => Ok(2),
+            V_PI if n == 0 => self.type_class_node(x.a, x.a, self.fw[x.b as usize], x.b),
+            V_THUNK if n == 0 && self.nd[x.a as usize].tag == N_APP => {
+                self.type_class_node(x.a, x.a, self.fw[x.b as usize], x.b)
+            }
+            _ => Ok(0),
+        }
+    }
+    /// A variable of type `ty` applied to n arguments is a type; the class of its members.
+    fn var_applied_class(&mut self, ty: u32, n: u32) -> R<u8> {
+        let x = self.vals[ty as usize];
+        if x.tag == V_SORT && n == 0 {
+            return Ok(self.zclass_sort_members(x.a));
+        }
+        if x.tag != V_PI {
+            return Ok(0);
+        }
+        let mut t = x.a;
+        for _ in 0..n {
+            if self.nd[t as usize].tag != N_PI {
+                return Ok(0);
+            }
+            t = self.nd[t as usize].b;
+        }
+        if self.nd[t as usize].tag != N_SORT {
+            return Ok(0);
+        }
+        let l = self.linst(self.nd[t as usize].a, self.fw[x.b as usize]);
+        Ok(self.zclass(l))
+    }
+    #[inline]
+    fn zclass_sort_members(&self, l: u32) -> u8 {
+        // a variable `A : Sort l`: its members are proofs iff l is zero
+        self.zclass(l)
+    }
+    /// The class of a term whose syntactic head is in node `n` under `fr`.
+    fn term_class_node(&mut self, mut n: u32, fr: u32) -> R<u8> {
+        let mut d = 0u32;
+        loop {
+            let nd = self.nd[n as usize];
+            match nd.tag {
+                N_APP => n = nd.a,
+                N_LAM => {
+                    n = nd.b;
+                    d += 1;
+                }
+                N_LET => {
+                    n = nd.c;
+                    d += 1;
+                }
+                N_CONST => {
+                    let ls = self.lsinst(nd.b, self.fw[fr as usize]);
+                    return self.const_class(nd.a, ls);
+                }
+                N_BVAR => {
+                    if nd.a < d {
+                        return Ok(0);
+                    }
+                    let v = self.fr_lookup(fr, nd.a - d);
+                    if v == 0 {
+                        return Ok(0);
+                    }
+                    return self.fast_class(v);
+                }
+                N_SORT | N_PI | N_NAT | N_BIG | N_STR | N_BYTES => return Ok(2),
+                N_PROJ => return self.proj_class(nd.a, nd.c),
+                _ => return Ok(0),
+            }
+        }
+    }
+    fn proj_class(&mut self, s: u32, i: u32) -> R<u8> {
+        if !self.tbl(s)? {
+            return Ok(0);
+        }
+        let (nf, body) = {
+            let tb = self.cinfo[s as usize].tbl.as_ref().unwrap();
+            (tb.nf, tb.bodies.get(i as usize).copied().unwrap_or(0))
+        };
+        if i >= nf || body == 0 {
+            return Ok(0);
+        }
+        // only the level-independent "never a proposition" answer
+        let mut t = body;
+        while self.nd[t as usize].tag == N_PI {
+            t = self.nd[t as usize].b;
+        }
+        if self.nd[t as usize].tag == N_SORT {
+            return Ok(2);
+        }
+        let mut n = 0u32;
+        let mut h = t;
+        while self.nd[h as usize].tag == N_APP {
+            h = self.nd[h as usize].a;
+            n += 1;
+        }
+        let hn = self.nd[h as usize];
+        if hn.tag == N_CONST && self.kind(hn.a)? != K_NONE {
+            let ci = &self.cinfo[hn.a as usize];
+            if n == ci.pi_arity && ci.res_sort != NONE32 && self.lv_never_zero(ci.res_sort) {
+                return Ok(2);
+            }
+        }
+        Ok(0)
+    }
+    /// The class of `c.{us} args` at any arity, from `c`'s stored type.
+    fn const_class(&mut self, c: u32, us: u32) -> R<u8> {
+        if self.kind(c)? == K_NONE {
+            return Ok(0);
+        }
+        let (ty, lps, nlps) = {
+            let ci = &self.cinfo[c as usize];
+            (ci.ty, ci.lps, ci.nlps)
+        };
+        if self.ll_len(us) != nlps {
+            return Ok(0);
+        }
+        if nlps == 0 {
+            let st = self.cinfo[c as usize].pd_state;
+            if st != 0 {
+                return Ok(st - 1);
+            }
+        }
+        let inst = self.inst_mk(lps, us);
+        let r = self.type_class_node(ty, ty, inst, 0)?;
+        if nlps == 0 {
+            self.cinfo[c as usize].pd_state = r + 1;
+        }
+        Ok(r)
+    }
     pub fn fast_class(&mut self, v: u32) -> R<u8> {
         let x = self.vals[v as usize];
         let c = x.flags & VF_CLASS;
@@ -472,25 +709,12 @@ impl Nm {
         }
         let r = match x.tag {
             V_SORT | V_PI | V_LAMTY | V_NAT | V_BIG | V_STR | V_BYTES => 2,
-            V_CONST | V_APP if self.sw_pifast => {
-                let h = self.vals[self.head_of(v) as usize];
-                if h.tag != V_CONST {
-                    0
-                } else {
-                    let k = self.kind(h.a)?;
-                    let na = self.nargs(v);
-                    let ci = &self.cinfo[h.a as usize];
-                    if ci.nlps != self.ll_len(h.b) {
-                        0
-                    } else if k == K_THM && na <= ci.pi_arity {
-                        1
-                    } else if ci.res_sort != NONE32 && na == ci.pi_arity {
-                        2
-                    } else {
-                        0
-                    }
-                }
-            }
+            _ if !self.sw_pifast => 0,
+            V_CONST => self.const_class(x.a, x.b)?,
+            V_APP => self.fast_class(x.head)?,
+            V_VAR => self.applied_type_class(x.b, 0)?,
+            V_PROJ => self.proj_class(x.a, x.head)?,
+            V_THUNK | V_LAM => self.term_class_node(x.a, x.b)?,
             _ => 0,
         };
         if r != 0 {
@@ -719,20 +943,38 @@ impl Nm {
     }
     /// Pairwise comparison of two spines' arguments (same count).
     fn args_conv(&mut self, a: u32, b: u32, fl: u8, rev: bool) -> R<bool> {
-        let xs = self.args_of(a);
-        let ys = self.args_of(b);
-        if xs.len() != ys.len() {
+        if self.nargs(a) != self.nargs(b) {
             return Ok(false);
         }
         let af = self.arg_flags(a, fl)?;
-        let n = xs.len();
-        for k in 0..n {
-            let i = if rev { n - 1 - k } else { k };
-            if xs[i] != ys[i] && !self.conv_t(xs[i], ys[i], af)? {
-                return Ok(false);
+        if rev {
+            let (mut x, mut y) = (a, b);
+            loop {
+                let (vx, vy) = (self.vals[x as usize], self.vals[y as usize]);
+                if vx.tag != V_APP {
+                    return Ok(true);
+                }
+                if vx.b != vy.b && !self.conv_t(vx.b, vy.b, af)? {
+                    return Ok(false);
+                }
+                if vx.a == vy.a {
+                    return Ok(true);
+                }
+                x = vx.a;
+                y = vy.a;
             }
         }
-        Ok(true)
+        self.args_conv_fwd(a, b, af)
+    }
+    fn args_conv_fwd(&mut self, x: u32, y: u32, af: u8) -> R<bool> {
+        let (vx, vy) = (self.vals[x as usize], self.vals[y as usize]);
+        if vx.tag != V_APP || x == y {
+            return Ok(true);
+        }
+        if !self.args_conv_fwd(vx.a, vy.a, af)? {
+            return Ok(false);
+        }
+        Ok(vx.b == vy.b || self.conv_t(vx.b, vy.b, af)?)
     }
 
     /// The stuck side of a one-sided delta step: a String literal against `String.ofList _`

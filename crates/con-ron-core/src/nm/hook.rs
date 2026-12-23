@@ -122,13 +122,17 @@ pub fn check_type(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantVa
         return None;
     }
     let t0 = std::time::Instant::now();
+    let i0 = instr_now();
     let m = nm();
     m.boundary();
     let r = match m.enter(pers, st, fe) {
         Err(e) => Err(e),
         Ok(()) => m.do_type(cv).map(|_| ()),
     };
-    unsafe { NM_NS += t0.elapsed().as_nanos() as u64 }
+    unsafe {
+        NM_NS += t0.elapsed().as_nanos() as u64;
+        NM_I += instr_now() - i0;
+    }
     Some(r)
 }
 
@@ -138,12 +142,16 @@ pub fn check_value(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantV
         return None;
     }
     let t0 = std::time::Instant::now();
+    let i0 = instr_now();
     let m = nm();
     let r = match m.enter(pers, st, fe) {
         Err(e) => Err(e),
         Ok(()) => m.do_value(cv, value, thm),
     };
-    unsafe { NM_NS += t0.elapsed().as_nanos() as u64 }
+    unsafe {
+        NM_NS += t0.elapsed().as_nanos() as u64;
+        NM_I += instr_now() - i0;
+    }
     Some(r)
 }
 
@@ -169,6 +177,7 @@ pub fn thm_is_prop(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantV
 }
 
 pub fn report() {
+    kind_report();
     let m = nm();
     if !m.sw_stats {
         return;
@@ -239,6 +248,9 @@ pub fn report() {
     e("eta_infer", c.eta_infer);
     e("binders", c.binders);
     e("unions", c.unions);
+    e("fr_words", c.fr_words);
+    e("fr_probe", c.fr_probe);
+    e("v_probe", c.v_probe);
     e("substs", c.substs);
     e("subst_nodes", c.subst_nodes);
     e("same_try", c.same_try);
@@ -306,5 +318,80 @@ impl Nm {
             V_PROJ => format!("{}.{}", self.show(x.b, d - 1), x.head),
             _ => "?".into(),
         }
+    }
+}
+
+// ---------------------------------------------------------------- per-kind instruction accounting
+pub static mut KIND_ON: u8 = 0; // 0 unknown, 1 off, 2 on
+pub static mut KIND_FD: i64 = -1;
+pub static mut KIND_I: [u64; 8] = [0; 8];
+pub static mut KIND_N: [u64; 8] = [0; 8];
+pub static mut NM_I: u64 = 0;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn sys3(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    let r: i64;
+    std::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e,
+        lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
+}
+pub fn instr_now() -> u64 {
+    unsafe {
+        if KIND_ON == 0 {
+            KIND_ON = if std::env::var("NM_KINDSTAT").map(|v| v != "0").unwrap_or(false) { 2 } else { 1 };
+        }
+        if KIND_ON != 2 {
+            return 0;
+        }
+        if KIND_FD < 0 {
+            let mut attr = [0u8; 64];
+            attr[4] = 64; // size
+            attr[8] = 1; // config = instructions (type 0 = hardware)
+            attr[40] = (1 << 5) | (1 << 6); // exclude kernel, hv
+            KIND_FD = sys3(298, attr.as_ptr() as i64, 0, -1, -1, 0);
+            if KIND_FD < 0 {
+                KIND_ON = 1;
+                return 0;
+            }
+        }
+        let mut v = 0u64;
+        sys3(0, KIND_FD, &mut v as *mut u64 as i64, 8, 0, 0);
+        v
+    }
+}
+pub fn kind_begin() -> u64 {
+    instr_now()
+}
+pub fn kind_end(k: usize, t0: u64) -> u64 {
+    unsafe {
+        if KIND_ON == 2 {
+            let d = instr_now() - t0;
+            KIND_I[k] += d;
+            KIND_N[k] += 1;
+            return d;
+        }
+    }
+    0
+}
+pub static mut BIG_T: u64 = 0;
+pub fn big_threshold() -> u64 {
+    unsafe {
+        if BIG_T == 0 {
+            BIG_T = std::env::var("NM_BIG").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+        }
+        BIG_T
+    }
+}
+pub fn kind_report() {
+    unsafe {
+        if KIND_ON != 2 {
+            return;
+        }
+        let names = ["defn", "defn-pinned", "thm", "opaque", "axiom", "inductive", "quot"];
+        for k in 0..7 {
+            eprintln!("NMK {:<12} n={} instr={}", names[k], KIND_N[k], KIND_I[k]);
+        }
+        eprintln!("NMK in_nm instr={}", NM_I);
+        eprintln!("NMK total_thread instr={}", instr_now());
     }
 }

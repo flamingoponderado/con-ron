@@ -20,6 +20,7 @@ pub mod red;
 pub mod tc;
 pub mod hook;
 pub mod syn;
+pub mod fe;
 
 pub type R<T> = Result<T, CheckError>;
 
@@ -198,6 +199,8 @@ pub const N_STR: u8 = 10;
 pub const N_BYTES: u8 = 11;
 pub const N_PROJ: u8 = 12;
 pub const NF_LP: u8 = 1;
+/// front end: every constant (and literal support constant) below this node is declared
+pub const NF_OK: u8 = 2;
 
 /// 16 bytes.  BVar: a=index.  Sort: a=level.  Const: a=cid, b=level list.  App: a=f, b=arg.
 /// Lam/Pi: a=domain, b=body.  Let: a=type, b=value, c=body.  Proj: a=struct cid, b=subject, c=field.
@@ -316,6 +319,10 @@ pub struct CInfo {
     pub res_sort: u32, // level of the sort the stored type's Pi telescope ends in; NONE32 if none
     pub pd_state: u8,  // prop datum: 0 not computed, 1 none, 2 some(pd_level)
     pub pd_level: u32,
+    /// front end: declared by a record the old code checked (loaded lazily from its environment)
+    pub old: bool,
+    /// front end: given to the old code's environment
+    pub conv: bool,
 }
 pub const NONE32: u32 = u32::MAX;
 
@@ -524,6 +531,12 @@ pub struct Nm {
     pub fbuf: Vec<u32>,
     pub eager: bool,
     pub c: Cnt,
+    // own front end (NM_FE)
+    pub fe_mode: bool,
+    pub fe_ingest: bool,
+    pub rt_next: u32,
+    pub rt_end: u32,
+    pub nps: Vec<u16>,
 }
 
 pub static mut NM: *mut Nm = std::ptr::null_mut();
@@ -623,6 +636,11 @@ impl Nm {
             fbuf: Vec::new(),
             eager: false,
             c: Cnt::default(),
+            fe_mode: false,
+            fe_ingest: false,
+            rt_next: 0,
+            rt_end: 0,
+            nps: Vec::new(),
         };
         // level 0 = zero, list 0 = empty
         m.lv.push(Lv { tag: L_ZERO, flags: LF_ZERO, a: 0, b: 0 });
@@ -994,22 +1012,59 @@ impl Nm {
     }
 
     #[inline]
-    fn shift_down(m: u64) -> u64 {
+    pub fn shift_down(m: u64) -> u64 {
         let mut r = (m & LOW63) >> 1;
         if m & OVF != 0 {
             r |= OVF | (1u64 << 62);
         }
         r
     }
-    fn push_node(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mut mask: u64) -> u32 {
+    pub fn push_node(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mut mask: u64) -> u32 {
         if rng <= 63 {
             mask &= (1u64 << rng) - 1;
+        }
+        self.c.nodes += 1;
+        if self.fe_mode {
+            if self.fe_ingest {
+                self.nps.push(0);
+            } else {
+                // a node made outside the ingest lives in the reserved low region
+                let i = self.rt_next;
+                if i >= self.rt_end {
+                    panic!("nm-fe: reserved node region exhausted (NM_FE_RT)");
+                }
+                self.rt_next += 1;
+                self.nd[i as usize] = Node { a, b, c, tag, flags, rng: rng.min(65535) as u16 };
+                self.nmask[i as usize] = mask;
+                return i;
+            }
         }
         let i = self.nd.len() as u32;
         self.nd.push(Node { a, b, c, tag, flags, rng: rng.min(65535) as u16 });
         self.nmask.push(mask);
-        self.c.nodes += 1;
         i
+    }
+    /// As `push_node`, with the mask taken as given.
+    pub fn push_node_raw(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mask: u64) -> u32 {
+        let r = self.push_node(tag, a, b, c, flags, 0, 0);
+        self.nd[r as usize].rng = rng.min(65535) as u16;
+        self.nmask[r as usize] = mask;
+        r
+    }
+    /// Front end: the con-ron handle `e` denotes the node `n` (so `cv_node` gives it back).
+    pub fn memo_handle(&mut self, e: &EIdx, n: u32) {
+        if !e.is_persistent() {
+            return;
+        }
+        let (wide, tag, idx) = (e.is_wide(), e.tag() as usize, e.idx_nat());
+        let m = if wide { &mut self.amap } else { &mut self.emap[tag] };
+        if idx >= m.len() {
+            let want = (idx + 1).max(m.len() * 2).max(1024);
+            m.resize(want, 0);
+        }
+        if m[idx] == 0 {
+            m[idx] = n;
+        }
     }
     pub fn mk_lit_node(&mut self, l: &Literal) -> u32 {
         match l {
@@ -1053,11 +1108,7 @@ impl Nm {
             ENodeView::BVar(i) => {
                 let m = if i < 63 { 1u64 << i } else { OVF };
                 let rng = (i + 1).min(1 << 30) as u32;
-                let i = self.nd.len() as u32;
-                self.nd.push(Node { a: v_u32(rng - 1), b: 0, c: 0, tag: N_BVAR, flags: 0, rng: rng.min(65535) as u16 });
-                self.nmask.push(m);
-                self.c.nodes += 1;
-                i
+                self.push_node_raw(N_BVAR, v_u32(rng - 1), 0, 0, 0, rng, m)
             }
             ENodeView::FVar(_, _) => return Err(CheckError::Invalid(code_points(&crate::arena::core::M_FVAR))),
             ENodeView::Sort(l) => {
@@ -1153,6 +1204,8 @@ impl Nm {
             res_sort: NONE32,
             pd_state: 0,
             pd_level: 0,
+            old: false,
+            conv: false,
         });
         self.cmap.insert(word, c);
         c
@@ -1164,6 +1217,9 @@ impl Nm {
         let k = self.cinfo[c as usize].kind;
         if k != K_NONE {
             return Ok(k);
+        }
+        if self.fe_mode && !self.cinfo[c as usize].old {
+            return Ok(K_NONE);
         }
         self.load_const(c)
     }

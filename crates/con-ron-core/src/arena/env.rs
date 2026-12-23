@@ -907,7 +907,12 @@ pub fn ifenv_find_base<'a>(pers: &'a PersTier, below: u64, n: &NIdx) -> Option<&
                 None
             }
         }
-        None => None,
+        None => {
+            if unsafe { crate::nm::fe::FE_ON } {
+                crate::nm::fe::miss(n.word);
+            }
+            None
+        }
     }
 }
 

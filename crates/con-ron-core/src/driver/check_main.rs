@@ -458,6 +458,12 @@ pub fn verdict_of<I: CheckerIo>(
 /// heap to the instance (`keep_heap`) rather than freeing it (con-leche task
 /// #336).
 pub fn check_main<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> u8 {
+    if crate::nm::fe::enabled() {
+        // UNVERIFIED prototype: nm's own front end; `None` = the pipeline below decides
+        if let Some(c) = crate::nm::fe::run(io, a, file) {
+            return c;
+        }
+    }
     let verified = a.verified;
     let mode = if verified { CheckMode::Verified } else { CheckMode::Trusted };
     let mut st = AState::empty();

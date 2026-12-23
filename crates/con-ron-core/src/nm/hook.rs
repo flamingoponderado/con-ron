@@ -69,7 +69,7 @@ impl Nm {
         Ok(())
     }
 
-    fn enter(&mut self, pers: &PersTier, st: &mut AState, fe: &IFEnv) -> R<()> {
+    pub fn enter(&mut self, pers: &PersTier, st: &mut AState, fe: &IFEnv) -> R<()> {
         self.pers = pers as *const PersTier;
         self.st = st as *mut AState;
         self.fe = fe as *const IFEnv;
@@ -77,7 +77,7 @@ impl Nm {
         self.load_pins()
     }
 
-    fn boundary(&mut self) {
+    pub fn boundary(&mut self) {
         self.c.decls += 1;
         self.note_peaks();
         if !self.sw_retain || self.vals.len() > self.flush_limit || self.fw.len() > 8 * self.flush_limit {

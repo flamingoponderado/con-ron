@@ -465,6 +465,29 @@ pub const V_CONST: u8 = 6; // a=cid, b=level list
 pub const V_VAR: u8 = 7; // a=level, b=type value
 pub const V_LAM: u8 = 8; // a=node, b=frame
 pub const V_PI: u8 = 9; // a=node, b=frame
+/// Origin write sites (NM_ORGW): the site of the `eval` call that meets a strict application
+/// node; nested strict applications inherit the site of the evaluation they are part of
+/// (PROOF-ARCH 20.1 `orgsOf`).  The first five are the sites proved at cp-nm e166165.
+pub const O_BETA: u16 = 1; // the body of a lambda closure at beta (apply_all)
+pub const O_FORCE: u16 = 2; // head and arguments of a forced thunk over an application
+pub const O_ZETA: u16 = 4; // value and body of a forced `let`
+pub const O_DELTA: u16 = 8; // a constant's value under the root frame
+pub const O_COD: u16 = 16; // the codomain of a Pi in the full walk of inference
+pub const O_IOTA: u16 = 32; // a recursor rule's right-hand side
+pub const O_DOM: u16 = 64; // binder domains (Pi / lambda closures, the telescope walk)
+pub const O_IARG: u16 = 128; // argument nodes evaluated by the node walk of inference (infer_app)
+pub const O_OTHER: u16 = 256; // the rest: inferPi / inferLet / check_lam, conversion's rules, the cheap grade, a record's top
+pub const O_PROVED: u16 = 31;
+pub const O_ALL: u16 = 511;
+/// The pending origin of a spine walk (PROOF-ARCH 19.1 `Pend`): `s` = the lambda type value it
+/// belongs to (0 = none), `w0` = the root lambda type, `lsp[off..off+len]` = sigma, newest first.
+#[derive(Clone, Copy, Default)]
+pub struct Og {
+    pub s: u32,
+    pub w0: u32,
+    pub off: u32,
+    pub len: u32,
+}
 pub const PV_GUARD_EVAL: usize = 0; // projection guard evaluated (memo miss), structure may be a Prop
 pub const PV_GUARD_USE: usize = 1; // projections typed out of a structure that may be a Prop (hits included)
 pub const PV_GUARD_ALL: usize = 2; // projections typed
@@ -885,6 +908,11 @@ pub struct Nm {
     /// region memo of `check_lam`: (lambda type, Pi) -> (level << 1) | verdict
     pub chkm: Tab64,
     pub sw_lsub: u8,
+    /// NM_ORGW: the sites whose strict application values get an origin (bits O_*)
+    pub sw_orgw: u16,
+    pub sw_sip: bool,
+    pub sw_pjio: bool,
+    pub sip: Vec<(u32, u32)>,
     pub sw_samek: u32,
     pub sw_orgty: bool,
     pub sw_pair2: bool,
@@ -892,6 +920,8 @@ pub struct Nm {
     pub px: Tab64,
     pub sw_orgb: u64,
     pub lso: Tab64,
+    pub tyo: Tab64,
+    pub lsq: Vec<(u32, u32)>,
     pub lsr: Vec<(u32, u32, u32)>,
     pub lsp: Vec<(u32, u32)>,
     pub fbuf: Vec<u32>,
@@ -1057,6 +1087,12 @@ impl Nm {
             chkm: Tab64::new(8),
             sw_lsub: std::env::var("NM_LSUB").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0),
             lso: Tab64::new(8),
+            tyo: Tab64::new(8),
+            lsq: Vec::new(),
+            sw_orgw: std::env::var("NM_ORGW").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(O_ALL),
+            sw_sip: envb("NM_SIP", true),
+            sw_pjio: envb("NM_PJIO", false),
+            sip: Vec::new(),
             sw_samek: std::env::var("NM_SAMEK").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
             sw_orgty: envb("NM_ORGTY", false),
             sw_pair2: envb("NM_PAIR2", true),
@@ -1104,8 +1140,23 @@ impl Nm {
             if pl == 1 && !has("NM_XR") {
                 m.sw_xr = 3407 | cp::XR_SAME | cp::XR_PGATE | cp::XR_UPRE | cp::XR_SPTEL;
             }
+            // round 10: level 1 = the machine proved at ~/cp-nm e166165 (PROOF-ARCH 19, 20):
+            // NM_LSUB=5 (substituted lambda type: origin per walk and in the type memo, keyed by
+            // the subject), NM_ORGW=31 (origins at beta, force, zeta, delta, the full walk's
+            // codomain; nested included), NM_PCLASS=2 (readProof2 = the head reader, then the
+            // reader on the readback; computed by round 6's readers), NM_PJIO (cheap type at a
+            // projection head of the spine walk).  NM_SIP (in-progress guard) has no claim.
             if pl == 1 && !has("NM_PCLASS") {
-                m.sw_pclass = 3;
+                m.sw_pclass = 2;
+            }
+            if pl == 1 && !has("NM_LSUB") {
+                m.sw_lsub = 5;
+            }
+            if pl == 1 && !has("NM_ORGW") {
+                m.sw_orgw = O_PROVED;
+            }
+            if pl == 1 && !has("NM_PJIO") {
+                m.sw_pjio = true;
             }
             if pl == 1 && !has("NM_SAMEPA") {
                 m.sw_samepa = true;
@@ -1149,6 +1200,10 @@ impl Nm {
                 m.sw_uf = if m.sw_xr & cp::XR_UF != 0 { 1 } else { 0 };
             }
         }
+        if m.sw_orgw != O_ALL && m.sw_strict == 1 {
+            // bit 4: an `ev` hit at a write site records an origin (only needed when some site does not write)
+            m.sw_strict = 5;
+        }
         // level 0 = zero, list 0 = empty
         m.lv.push(Lv { tag: L_ZERO, flags: LF_ZERO, a: 0, b: 0 });
         m.lv_tree.push(None);
@@ -1191,6 +1246,8 @@ impl Nm {
         self.pd.clear();
         self.px.clear();
         self.lso.clear();
+        self.tyo.clear();
+        self.lsq.clear();
         self.lsr.clear();
         self.lsp.clear();
         if self.sw_lvf {
@@ -3184,6 +3241,11 @@ impl Nm {
     /// hash-consed thunks (node, trimmed frame); Proj is a projection value on a thunk.
     #[inline(always)]
     pub fn eval(&mut self, n: u32, env: u32) -> R<u32> {
+        self.eval_s::<{ O_OTHER }>(n, env)
+    }
+    /// `eval` at a named origin write site (NM_ORGW).
+    #[inline(always)]
+    pub fn eval_s<const S: u16>(&mut self, n: u32, env: u32) -> R<u32> {
         let nd = self.nd[n as usize];
         if nd.tag == N_BVAR {
             let v = self.fr_lookup(env, nd.a);
@@ -3197,10 +3259,10 @@ impl Nm {
                 }
             }
         }
-        self.eval_c(n, env)
+        self.eval_c::<S>(n, env)
     }
     #[inline(never)]
-    pub fn eval_c(&mut self, n: u32, env: u32) -> R<u32> {
+    pub fn eval_c<const S: u16>(&mut self, n: u32, env: u32) -> R<u32> {
         dep!(self, 0);
         let nd = self.nd[n as usize];
         match nd.tag {
@@ -3258,14 +3320,15 @@ impl Nm {
             N_STR => Ok(self.intern(V_STR, nd.a, 0, 0)),
             N_BYTES => Ok(self.intern(V_BYTES, nd.a, 0, 0)),
             N_PROJ => {
-                let ve = self.eval(nd.b, env)?;
+                let ve = self.eval_s::<S>(nd.b, env)?;
                 Ok(self.intern(V_PROJ, nd.a, ve, nd.c))
             }
             _ => {
                 cnt!(self, eval_calls);
                 let f = self.fr_make(env, self.nmask.g(n as usize), nd.flags & NF_LP != 0, 0, 0)?;
-                if nd.tag == N_APP && self.sw_strict != 0 {
-                    let mut ok = self.sw_strict == 2;
+                let st = self.sw_strict;
+                if nd.tag == N_APP && st != 0 {
+                    let mut ok = st == 2;
                     if !ok {
                         let hn = self.nd[nd.c as usize];
                         ok = match hn.tag {
@@ -3281,19 +3344,28 @@ impl Nm {
                     if ok {
                         let key = ((f as u64) << 32) | n as u64;
                         let c = self.ev.get(key);
-                        if c != 0 {
+                        let v = if c != 0 {
                             cnt!(self, ev_hit);
-                            return Ok(c);
-                        }
-                        cnt!(self, ev_miss);
-                        let v = self.force_app(n, f)?;
-                        self.ev.put(key, v);
-                        if self.org.len() <= v as usize {
-                            let l = self.vals.len();
-                            self.org.resize(l, 0);
-                        }
-                        if self.org[v as usize] == 0 {
-                            self.org[v as usize] = key;
+                            if st & 4 == 0 {
+                                return Ok(c);
+                            }
+                            c
+                        } else {
+                            cnt!(self, ev_miss);
+                            let v = self.force_app::<S>(n, f)?;
+                            self.ev.put(key, v);
+                            v
+                        };
+                        // an `ev` hit at a write site records too unless every site writes (then the miss did)
+                        if self.sw_orgw & S != 0 && self.vals[v as usize].tag == V_APP {
+                            if self.org.len() <= v as usize {
+                                let l = self.vals.len();
+                                self.org.resize(l, 0);
+                            }
+                            if self.org[v as usize] == 0 {
+                                self.org[v as usize] = key;
+                                self.pv[60] += 1;
+                            }
                         }
                         return Ok(v);
                     }
@@ -3333,7 +3405,7 @@ impl Nm {
             cnt!(self, beta);
             let body = self.nd[f.a as usize].b;
             let f2 = self.open(body, f.b, va)?;
-            self.eval(body, f2)
+            self.eval_s::<{ O_BETA }>(body, f2)
         } else {
             Ok(self.mk_app(vf, &[va]))
         }
@@ -3345,9 +3417,12 @@ impl Nm {
     /// `eval` of `n` under `src` extended with `pend` (outermost first; 0 = unused binding).
     /// Every compound node met has a mask without the overflow bit (callers check the root).
     pub fn eval_n(&mut self, n: u32, src: u32, pend: &[u32]) -> R<u32> {
+        self.eval_ns::<{ O_OTHER }>(n, src, pend)
+    }
+    pub fn eval_ns<const S: u16>(&mut self, n: u32, src: u32, pend: &[u32]) -> R<u32> {
         let k = pend.len() as u32;
         if k == 0 {
-            return self.eval(n, src);
+            return self.eval_s::<S>(n, src);
         }
         let nd = self.nd[n as usize];
         match nd.tag {
@@ -3360,12 +3435,12 @@ impl Nm {
             }
             N_SORT | N_CONST | N_NAT | N_BIG | N_STR | N_BYTES => self.eval(n, src),
             N_PROJ => {
-                let ve = self.eval_n(nd.b, src, pend)?;
+                let ve = self.eval_ns::<S>(nd.b, src, pend)?;
                 Ok(self.intern(V_PROJ, nd.a, ve, nd.c))
             }
             _ => {
                 let f = self.fr_make_n(src, self.nmask.g(n as usize), nd.flags & NF_LP != 0, pend)?;
-                self.eval(n, f)
+                self.eval_s::<S>(n, f)
             }
         }
     }
@@ -3412,7 +3487,7 @@ impl Nm {
                     self.c.beta += j as u64;
                 }
                 let fr = if j == 1 { self.open(b, fv.b, args[i])? } else { self.fr_make_n(fv.b, self.nmask.g(b as usize), self.lp(b), &args[i..i + j])? };
-                f = self.eval(b, fr)?;
+                f = self.eval_s::<{ O_BETA }>(b, fr)?;
                 i += j;
             } else {
                 return Ok(self.mk_app(f, &args[i..]));

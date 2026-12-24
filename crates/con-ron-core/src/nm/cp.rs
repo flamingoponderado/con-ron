@@ -351,7 +351,15 @@ impl Nm {
             }
         }
         self.pv[PV_SPINE] += 1;
-        let mut t = self.infer_val(xa.head)?;
+        let mut t = if self.sw_pjio && !self.cheap && self.tag(xa.head) == V_PROJ {
+            // PROOF-ARCH 20.4 (`headTyS`): the cheap type of a projection head
+            self.cheap = true;
+            let r = self.infer_val_io(xa.head);
+            self.cheap = false;
+            r?
+        } else {
+            self.infer_val(xa.head)?
+        };
         let mut typed = self.tag(t) != V_LAMTY;
         // the head's type is walked as a telescope (Pi node, frame, pending arguments), as
         // `infer_app` does: a domain value is made only for a pair that differs, and no Pi

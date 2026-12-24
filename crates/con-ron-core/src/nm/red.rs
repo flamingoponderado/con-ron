@@ -88,12 +88,12 @@ impl Nm {
                 cnt!(self, force);
                 let nd = self.nd[v.a as usize];
                 if nd.tag == N_APP {
-                    Ok(Some(self.force_app(v.a, v.b)?))
+                    Ok(Some(self.force_app::<{ O_FORCE }>(v.a, v.b)?))
                 } else {
                     cnt!(self, zeta);
-                    let vv = self.eval(nd.b, v.b)?;
+                    let vv = self.eval_s::<{ O_ZETA }>(nd.b, v.b)?;
                     let f2 = self.open(nd.c, v.b, vv)?;
-                    Ok(Some(self.eval(nd.c, f2)?))
+                    Ok(Some(self.eval_s::<{ O_ZETA }>(nd.c, f2)?))
                 }
             }
             V_APP => {
@@ -139,10 +139,10 @@ impl Nm {
     pub fn reapply(&mut self, h: u32, old: u32) -> R<u32> {
         self.reapply_go(h, old)
     }
-    pub fn force_app(&mut self, n: u32, fr: u32) -> R<u32> {
+    pub fn force_app<const S: u16>(&mut self, n: u32, fr: u32) -> R<u32> {
         let nd = self.nd[n as usize];
         if nd.tag != N_APP {
-            return self.eval(n, fr);
+            return self.eval_s::<S>(n, fr);
         }
         // the argument nodes of the spine, outermost application last
         let mut buf = [0u32; 16];
@@ -165,17 +165,17 @@ impl Nm {
             cnt += 1;
             h = x.a;
         }
-        let f = self.eval(h, fr)?;
+        let f = self.eval_s::<S>(h, fr)?;
         if cnt <= 16 {
             let mut vs = [0u32; 16];
             for i in 0..cnt {
-                vs[i] = self.eval(buf[cnt - 1 - i], fr)?;
+                vs[i] = self.eval_s::<S>(buf[cnt - 1 - i], fr)?;
             }
             self.apply_all(f, &vs[..cnt])
         } else {
             let mut vs: Vec<u32> = Vec::with_capacity(cnt);
             for i in 0..cnt {
-                vs.push(self.eval(big[cnt - 1 - i], fr)?);
+                vs.push(self.eval_s::<S>(big[cnt - 1 - i], fr)?);
             }
             self.apply_all(f, &vs)
         }
@@ -306,7 +306,7 @@ impl Nm {
         if body == 0 {
             let inst = self.inst_mk(lps, hv.b);
             let fr = self.fr_root(inst);
-            body = self.eval(val, fr)?;
+            body = self.eval_s::<{ O_DELTA }>(val, fr)?;
             self.vals[h as usize].unf = body;
         }
         let r = self.reapply(body, v)?;
@@ -1082,7 +1082,7 @@ impl Nm {
         vs.extend_from_slice(&args[0..rp as usize]);
         vs.extend_from_slice(&margs[cnp as usize..]);
         let fr = self.fr_build(inst, &vs, self.nmask.g(rl.body as usize), self.lp(rl.body))?;
-        let mut r = self.eval(rl.body, fr)?;
+        let mut r = self.eval_s::<{ O_IOTA }>(rl.body, fr)?;
         if na > mi + 1 {
             r = self.apply_all(r, &all[(mi + 1) as usize..])?;
         }

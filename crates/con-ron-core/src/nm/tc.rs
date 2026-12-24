@@ -73,16 +73,158 @@ impl Nm {
             return Ok(m);
         }
         let v = self.vals[w as usize];
-        let d = self.eval(self.nd[v.a as usize].a, v.b)?;
+        let d = self.eval_s::<{ O_DOM }>(self.nd[v.a as usize].a, v.b)?;
         self.vm[w as usize].wcc = d;
         Ok(d)
     }
     pub fn pi_cod(&mut self, w: u32, x: u32) -> R<u32> {
+        self.pi_cod_og(w, x, O_OTHER)
+    }
+    /// The walk's step as proved (PROOF-ARCH 19.1, `walkP`): `og` is the walk's pending origin
+    /// (`og.s` = the lambda type it belongs to, 0 = none; root closure `og.w0`; pending
+    /// substitution `lsp[og.off .. og.off + og.len]`, newest first).  On return `og` is the
+    /// origin of the result (none unless the result is a lambda type made here).
+    /// NM_LSUB=3: `w` a lambda type, full grade: the ROOT's body typed at the root's canonical
+    /// variable (a `tyt` hit), then ONE simultaneous substitution of (root level, x) :: pending.
+    /// No level filter, no composition, no `s != t` test; the origin is never stored in a table.
+    pub fn pi_cod_walk(&mut self, w: u32, x: u32, og: &mut Og) -> R<u32> {
+        let v = self.vals[w as usize];
+        if v.tag != V_LAMTY || self.sw_lsub < 3 || !self.sw_bsub || self.cheap || !self.sw_proved {
+            *og = Og::default();
+            let site = if self.cheap { O_OTHER } else { O_COD };
+            return self.pi_cod_og(w, x, site);
+        }
+        let has = og.s == w && og.s != 0;
+        let (w0, off, len) = if has { (og.w0, og.off as usize, og.len as usize) } else { (w, 0, 0) };
+        *og = Og::default();
+        self.pv[PV_LT_APP] += 1;
+        if has {
+            self.pv[56] += 1;
+        } else if self.sw_lsub >= 4 {
+            // measurement only (NM_LSUB=4): would the closure-keyed table of round 9 have had an origin here?
+            if self.lso.get(w as u64 + 1) != 0 {
+                self.pv[57] += 1;
+            }
+        }
+        let v0 = self.vals[w0 as usize];
+        let body0 = self.nd[v0.a as usize].b;
+        let d0 = self.pi_dom(w0)?;
+        let l = v0.vd;
+        let xc0 = self.fresh(l, d0);
+        let f2 = self.open(body0, v0.b, xc0)?;
+        let i0 = if self.sw_lsub >= 4 { super::hook::instr_now() } else { 0 };
+        let t = self.infer(body0, f2, true)?;
+        if self.sw_lsub >= 4 {
+            let dt = super::hook::instr_now() - i0;
+            self.pv[58] += dt;
+            if !has && self.lso.get(w as u64 + 1) != 0 {
+                self.pv[59] += dt;
+            }
+        }
+        // sigma' = (l0, x) :: sigma  (x == 0: the root's body does not mention its variable, so
+        // level l0 does not occur in `t` and in no later root: the entry is left out, same value)
+        let o2 = self.lsp.len();
+        if x != 0 && !(len == 0 && x == xc0) {
+            self.lsp.push((l, x));
+        }
+        for k in 0..len {
+            let p = self.lsp[off + k];
+            self.lsp.push(p);
+        }
+        let n2 = self.lsp.len() - o2;
+        let s = if n2 == 0 {
+            t
+        } else {
+            let ps: Vec<(u32, u32)> = self.lsp[o2..o2 + n2].to_vec();
+            self.substm(t, &ps)?
+        };
+        if self.tag(t) == V_LAMTY {
+            *og = Og { s, w0: t, off: o2 as u32, len: n2 as u32 };
+            if self.sw_lsub >= 4 && s != t && self.lso.get(s as u64 + 1) == 0 {
+                self.lso.put(s as u64 + 1, 1);
+            }
+        } else {
+            self.lsp.truncate(o2);
+        }
+        Ok(s)
+    }
+    /// NM_LSUB=5 (PROOF-ARCH 20.2): the type memo's entry of a subject holds (type, origin).
+    /// `tyo[key]` is the origin part: key = the `tyt` key (frame, node) of a node subject, or
+    /// (value, 0xffffffff) of an application value typed by the value walk.
+    pub fn og_store(&mut self, key: u64, og: Og, lsp0: usize) {
+        // sigma is copied to the persistent (region) list `lsq`; the walk's scratch is released
+        if self.tyo.get(key) == 0 {
+            let o = self.lsq.len();
+            for k in 0..og.len as usize {
+                let p = self.lsp[og.off as usize + k];
+                self.lsq.push(p);
+            }
+            self.lsr.push((og.w0, o as u32, og.len));
+            self.tyo.put(key, self.lsr.len() as u32);
+        }
+        self.lsp.truncate(lsp0);
+        self.pv[62] += 1;
+    }
+    /// The origin stored with the type `t` of the subject value `v` (none unless `v` is a thunk
+    /// over an application, or an application typed through its origin's node or by the value walk).
+    pub fn og_of_subject(&mut self, v: u32, t: u32) -> Og {
+        let x = self.vals[v as usize];
+        let key = match x.tag {
+            V_THUNK if self.nd[x.a as usize].tag == N_APP => {
+                match self.fr_make(x.b, self.nmask.g(x.a as usize), self.nd[x.a as usize].flags & NF_LP != 0, 0, 0) {
+                    Ok(f) => ((f as u64) << 32) | x.a as u64,
+                    Err(_) => return Og::default(),
+                }
+            }
+            V_APP => {
+                let o = self.org.get(v as usize).copied().unwrap_or(0);
+                if self.sw_orgty && o != 0 && self.ev.get(o) == v {
+                    o
+                } else {
+                    ((v as u64) << 32) | 0xffff_ffff
+                }
+            }
+            _ => return Og::default(),
+        };
+        let r = self.tyo.get(key);
+        if r == 0 {
+            return Og::default();
+        }
+        // the entry belongs to the type stored for this subject
+        let tk = if key as u32 == 0xffff_ffff { self.vm[v as usize].ty } else { self.tyt.get(key) >> 1 };
+        if tk != t {
+            return Og::default();
+        }
+        let (w0, off, len) = self.lsr[r as usize - 1];
+        self.pv[63] += 1;
+        // into the walk's scratch (released by the walk's truncation)
+        let o = self.lsp.len();
+        for k in 0..len as usize {
+            let p = self.lsq[off as usize + k];
+            self.lsp.push(p);
+        }
+        Og { s: t, w0, off: o as u32, len }
+    }
+    pub fn pi_cod_og(&mut self, w: u32, x: u32, site: u16) -> R<u32> {
         let v = self.vals[w as usize];
         let body = self.nd[v.a as usize].b;
         if v.tag == V_PI {
             let f2 = self.open(body, v.b, x)?;
-            return self.eval(body, f2);
+            return if site == O_COD { self.eval_s::<{ O_COD }>(body, f2) } else { self.eval(body, f2) };
+        }
+        if self.sw_lsub >= 3 && self.sw_proved && self.sw_bsub && !self.cheap {
+            let d = self.pi_dom(w)?;
+            let xc = self.fresh(v.vd, d);
+            if x != xc && x != 0 {
+                // a caller outside the two spine walks: the proved step with origin none
+                let mut og = Og::default();
+                let lsp0 = self.lsp.len();
+                let r = self.pi_cod_walk(w, x, &mut og);
+                if self.sw_lsub >= 3 {
+                    self.lsp.truncate(lsp0);
+                }
+                return r;
+            }
         }
         // the type of a lambda: its body's type at the canonical variable, instantiated
         let d = self.pi_dom(w)?;
@@ -103,7 +245,7 @@ impl Nm {
                 return Ok(t);
             }
             self.pv[PV_LT_APP] += 1;
-            if self.sw_bsub && !self.cheap && self.sw_lsub != 0 {
+            if self.sw_bsub && !self.cheap && (self.sw_lsub == 1 || self.sw_lsub == 2) {
                 // NM_LSUB (round 9; NOT in the proved machine, proposed to the proof side): a
                 // lambda type that is `substVs(root, ps)` of a lambda type `root` typed at its
                 // canonical variables keeps that origin; its body is not typed again with the
@@ -542,7 +684,7 @@ impl Nm {
         }
     }
     /// One application step at a type VALUE `ft` (weak-head normalised to a Pi-like value).
-    pub fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool) -> R<u32> {
+    pub fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool, og: &mut Og) -> R<u32> {
         let w = self.ensure_pi(ft)?;
         if full {
             let ta = self.infer(a, f, true)?;
@@ -551,8 +693,8 @@ impl Nm {
         }
         let wv = self.vals[w as usize];
         let body = self.nd[wv.a as usize].b;
-        let va = if self.nmask.g(body as usize) & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
-        self.pi_cod(w, va)
+        let va = if self.nmask.g(body as usize) & 1 == 0 && self.sw_trim { 0 } else { self.eval_s::<{ O_IARG }>(a, f)? };
+        self.pi_cod_walk(w, va, og)
     }
     /// The type of the application spine `n` under `f`.  The function type is walked as a
     /// telescope `(Pi node, frame, pending arguments)`: no Pi closure is made per argument.
@@ -583,13 +725,20 @@ impl Nm {
         let mut pk = 0usize; // pending arguments
         let mut tel = false;
         let (mut pn, mut pf) = (0u32, 0u32);
+        let mut og = Og::default();
+        let lsp0 = self.lsp.len();
+        if self.tag(t) == V_LAMTY && self.sw_lsub == 5 && full && !self.cheap && self.sw_proved && self.nd[h as usize].tag == N_BVAR {
+            // PROOF-ARCH 20.2: the walk starts from the origin stored with the head's type (key: the SUBJECT)
+            let hv = self.fr_lookup(f, self.nd[h as usize].a);
+            og = self.og_of_subject(hv, t);
+        }
         for i in 0..cnt {
             let a = if cnt <= 16 { buf[cnt - 1 - i] } else { big[cnt - 1 - i] };
             if tel {
                 let x = self.nd[pn as usize];
                 if x.tag != N_PI || self.nmask.g(x.b as usize) & OVF != 0 || pk >= 16 {
                     cnt!(self, tel_mat);
-                    t = self.eval_n(pn, pf, &pbuf[..pk])?;
+                    t = if full { self.eval_ns::<{ O_COD }>(pn, pf, &pbuf[..pk])? } else { self.eval_n(pn, pf, &pbuf[..pk])? };
                     tel = false;
                 }
             }
@@ -606,7 +755,7 @@ impl Nm {
                     }
                 }
                 if !tel {
-                    t = self.infer_app_step(if w != 0 { w } else { t }, a, f, full)?;
+                    t = self.infer_app_step(if w != 0 { w } else { t }, a, f, full, &mut og)?;
                     continue;
                 }
             }
@@ -614,16 +763,24 @@ impl Nm {
             let x = self.nd[pn as usize];
             if full {
                 let ta = self.infer(a, f, true)?;
-                let d = self.eval_n(x.a, pf, &pbuf[..pk])?;
+                let d = self.eval_ns::<{ O_DOM }>(x.a, pf, &pbuf[..pk])?;
                 self.check_arg(a, f, ta, d)?;
             }
-            let va = if self.nmask.g(x.b as usize) & 1 == 0 { 0 } else { self.eval(a, f)? };
+            let va = if self.nmask.g(x.b as usize) & 1 == 0 { 0 } else { self.eval_s::<{ O_IARG }>(a, f)? };
             pbuf[pk] = va;
             pk += 1;
             pn = x.b;
         }
         if tel {
-            t = self.eval_n(pn, pf, &pbuf[..pk])?;
+            t = if full { self.eval_ns::<{ O_COD }>(pn, pf, &pbuf[..pk])? } else { self.eval_n(pn, pf, &pbuf[..pk])? };
+        }
+        if self.sw_lsub >= 3 {
+            if og.s != 0 && og.s == t && self.sw_lsub == 5 && full && !self.cheap && self.sw_proved {
+                // ... and returns the origin it ends with: stored next to the type of (n, f)
+                self.og_store(((f as u64) << 32) | n as u64, og, lsp0);
+            } else {
+                self.lsp.truncate(lsp0);
+            }
         }
         Ok(t)
     }
@@ -976,6 +1133,11 @@ impl Nm {
             V_APP => {
                 let mut t = self.infer_val_full(x.head)?;
                 let args = self.args_of(v);
+                let mut og = Og::default();
+                let lsp0 = self.lsp.len();
+                if self.tag(t) == V_LAMTY && self.sw_lsub == 5 && self.sw_proved {
+                    og = self.og_of_subject(x.head, t);
+                }
                 for &a in args.iter() {
                     let w = self.ensure_pi(t)?;
                     let ta = self.infer_val_full(a)?;
@@ -983,7 +1145,14 @@ impl Nm {
                     if ta != d && !self.check_ty(self.vd(a), ta, d)? {
                         return Err(inv(&M_APP_MISMATCH));
                     }
-                    t = self.pi_cod(w, a)?;
+                    t = self.pi_cod_walk(w, a, &mut og)?;
+                }
+                if self.sw_lsub >= 3 {
+                    if og.s != 0 && og.s == t && self.sw_lsub == 5 && self.sw_proved {
+                        self.og_store(((v as u64) << 32) | 0xffff_ffff, og, lsp0);
+                    } else {
+                        self.lsp.truncate(lsp0);
+                    }
                 }
                 t
             }
@@ -1468,6 +1637,52 @@ impl Nm {
                     _ => return self.is_proof_full(v),
                 }
             }
+            if self.sw_pclass == 6 {
+                // measurement: the head reader against round 6's readers
+                let r = self.read_proof(v, 8)?;
+                let saved = self.vals[v as usize].flags;
+                let fc = self.fast_class(v)?;
+                self.vals[v as usize].flags = saved;
+                if r != 0 {
+                    if fc == r {
+                        self.pv[36] += 1;
+                    } else if fc == 0 {
+                        self.pv[37] += 1;
+                    } else {
+                        self.pv[38] += 1;
+                    }
+                } else if fc != 0 {
+                    self.pv[39] += 1;
+                } else {
+                    self.pv[35] += 1;
+                }
+                let r = if r != 0 { r } else { fc };
+                match r {
+                    1 => return Ok(true),
+                    2 => return Ok(false),
+                    _ => return self.is_proof_full(v),
+                }
+            }
+            if self.sw_pclass == 5 {
+                // NM_PCLASS=5 (round 10; PROOF-ARCH 20.3 `readProof2`): the head reader, and where
+                // it does not know, the reader on the readback (`proofPW(rb v)`), computed here by
+                // round 6's node/value readers (`fast_class`; the equation is an L2 obligation)
+                let c = self.vals[v as usize].flags & VF_CLASS;
+                let mut r = c;
+                if r == 0 {
+                    r = self.read_proof(v, 8)?;
+                    if r != 0 {
+                        self.vals[v as usize].flags |= r;
+                    } else {
+                        r = self.fast_class(v)?;
+                    }
+                }
+                match r {
+                    1 => return Ok(true),
+                    2 => return Ok(false),
+                    _ => return self.is_proof_full(v),
+                }
+            }
             if self.sw_pclass == 4 {
                 // NM_PCLASS=4 (round 9): the proved reader, then round 6's readers as a FILTER
                 // that may only answer "not a proof" (no claim), then the memo, the cheap filter
@@ -1701,9 +1916,32 @@ impl Nm {
         self.pv[54] += 1;
         self.pv[55] += pend.len() as u64;
         cnt!(self, same_try);
+        if self.sw_sip {
+            // NM_SIP (round 10; a gate without a claim): an attempt on a pair whose attempt is in
+            // progress does not apply.  Without it `(g x, h x)` with origins `(f y, [g, x])`,
+            // `(f y, [h, x])` asks for `(g, h)`, whose typed lambda rule at the fresh variable
+            // `x` asks for `(g x, h x)` again (cslib, origins written at beta only)
+            for k in 0..self.sip.len() {
+                if self.sip[k] == (a, b) {
+                    self.pv[61] += 1;
+                    return Ok(false);
+                }
+            }
+            let l = self.sip.len();
+            self.sip.push((a, b));
+            let r = self.same_entries(pend);
+            self.sip.truncate(l);
+            return r;
+        }
+        self.same_entries(pend)
+    }
+    fn same_entries(&mut self, pend: Vec<(u32, u32)>) -> R<bool> {
         for (p, q) in pend {
             if self.sw_samep {
                 // provable form: both entries typed at the full grade, then the unconditional comparison
+                // (counters: entries typed / of which a type-memo hit, PROOF-ARCH 20.5 item 1)
+                self.pv[33] += 2;
+                self.pv[34] += (self.vals[p as usize].flags & VF_FULL != 0) as u64 + (self.vals[q as usize].flags & VF_FULL != 0) as u64;
                 self.infer_val_full(p)?;
                 self.infer_val_full(q)?;
                 if self.is_proof(p)? && self.is_proof(q)? {

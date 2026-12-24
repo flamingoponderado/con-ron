@@ -62,12 +62,16 @@ impl Nm {
             eprintln!("NMT{:w$}cv ty={} {}  =?=  {}", "", ty, self.show(a, self.sw_trace), self.show(b, self.sw_trace), w = self.tdepth);
             self.tdepth += 1;
         }
+        self.cc_hit = false;
         let r = self.cv_main(a, b, ty);
         if self.sw_trace > 0 {
             self.tdepth -= 1;
             eprintln!("NMT{:w$}-> {:?}", "", r.as_ref().ok(), w = self.tdepth);
         }
         let r = r?;
+        // closure congruence as proved is an UNCONDITIONAL verdict: its entry is untyped
+        let ty = if self.cc_hit { 0 } else { ty };
+        self.cc_hit = false;
         if self.tag(a) == V_LAMTY || self.tag(b) == V_LAMTY {
             return Ok(r);
         }
@@ -93,6 +97,7 @@ impl Nm {
             return self.conv_lamty(a, b);
         }
         if self.sw_xr & XR_SAME != 0 && self.same_closure(a, b)? {
+            self.cc_hit = self.sw_samep;
             cnt!(self, conv_quick);
             return Ok(true);
         }

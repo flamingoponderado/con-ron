@@ -103,7 +103,8 @@ impl Nm {
                 return Ok(t);
             }
             self.pv[PV_LT_APP] += 1;
-            if self.sw_bsub {
+            if self.sw_bsub && !self.cheap {
+                // (only the FULL walk: inside a cheap inference the instance is typed at the cheap grade, which is the cheap grade's beta-first rule)
                 // the body's FULL type at the canonical variable (a memo hit: the lambda was
                 // typed there), then the argument substituted for the variable in that type
                 let f2 = self.open(body, v.b, xc)?;
@@ -361,12 +362,6 @@ impl Nm {
     pub fn check_lam_x(&mut self, svd: u32, w: u32, a: u32) -> R<bool> {
         super::dep!(self, 1);
         self.pv[PV_CHK_LAM] += 1;
-        if self.sw_chkp && self.sw_chkmemo {
-            let r = self.chkm.get(((w as u64) << 32) | a as u64);
-            if r != 0 {
-                return Ok(r & 1 == 1);
-            }
-        }
         let wa = if self.tag(a) == V_PI {
             a
         } else if self.tag(a) == V_LAMTY {
@@ -389,10 +384,12 @@ impl Nm {
         if lvl != wv.vd {
             self.pv[PV_CHK_DEEP] += 1;
         }
-        let key = ((w as u64) << 32) | if self.sw_chkp { a } else { wa } as u64;
-        if self.sw_chkmemo && !self.sw_chkp {
+        // as proved (16.6 (b), 17): key (closure, whnf A); under NM_CHKP the variable's level does
+        // not depend on the subject and the entry holds no level
+        let key = ((w as u64) << 32) | wa as u64;
+        if self.sw_chkmemo {
             let r = self.chkm.get(key);
-            if r != 0 && (r >> 1) <= lvl {
+            if r != 0 && (self.sw_chkp || (r >> 1) <= lvl) {
                 return Ok(r & 1 == 1);
             }
         }
@@ -411,7 +408,7 @@ impl Nm {
             self.conv_ty(tb, cod)?
         };
         if self.sw_chkmemo {
-            self.chkm.put(key, (lvl << 1) | r as u32);
+            self.chkm.put(key, ((lvl + if self.sw_chkp { 1 } else { 0 }) << 1) | r as u32);
         }
         Ok(r)
     }
@@ -1440,7 +1437,7 @@ impl Nm {
             }
             fa = x.b as usize;
             fb = y.b as usize;
-        } else if x.tag == V_APP && self.sw_strict != 0 {
+        } else if x.tag == V_APP && self.sw_strict != 0 && (!self.sw_samep || self.sw_samepa) {
             let oa = self.org.get(a as usize).copied().unwrap_or(0);
             let ob = self.org.get(b as usize).copied().unwrap_or(0);
             if oa == 0 || ob == 0 || oa as u32 != ob as u32 {
@@ -1479,6 +1476,9 @@ impl Nm {
                 // provable form: both entries typed at the full grade, then the unconditional comparison
                 self.infer_val_full(p)?;
                 self.infer_val_full(q)?;
+                if self.is_proof(p)? && self.is_proof(q)? {
+                    continue;
+                }
                 let saved = self.cu_full;
                 self.cu_full = true;
                 let r = self.conv_u(p, q);

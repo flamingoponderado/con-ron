@@ -833,6 +833,9 @@ pub struct Nm {
     /// round 8: closure congruence in its provable form (16.7 item 2)
     pub sw_samep: bool,
     pub cu_full: bool,
+    pub cc_hit: bool,
+    /// measurement: the provable closure congruence also at an evaluated application with a recorded origin (node, frame)
+    pub sw_samepa: bool,
     /// NM_PFULL: `is_proof` by full rows (0: round 6's cheap rows, for measurement)
     pub sw_pfull: bool,
     /// always-on counters of rare events (see `PV_*`)
@@ -1007,6 +1010,8 @@ impl Nm {
             sw_bsub: envb("NM_BSUB", false),
             sw_samep: envb("NM_SAMEP", false),
             cu_full: false,
+            cc_hit: false,
+            sw_samepa: envb("NM_SAMEPA", false),
             sw_pfull: envb("NM_PFULL", true),
             pv: [0; 34],
             sw_cp: false,
@@ -1072,7 +1077,15 @@ impl Nm {
             // at sort/Pi pairs, is_proof filter, cheap grade as proved at the proved sites,
             // check_lam memo keyed (closure, A)
             if pl == 1 && !has("NM_XR") {
-                m.sw_xr = 3407;
+                m.sw_xr = 3407 | cp::XR_SAME;
+            }
+            if pl == 1 {
+                if !has("NM_BSUB") {
+                    m.sw_bsub = true;
+                }
+                if !has("NM_SAMEP") {
+                    m.sw_samep = true;
+                }
             }
             if pl == 1 && !has("NM_IOGRADE") {
                 m.sw_io = 24;
@@ -2653,6 +2666,11 @@ impl Nm {
         }
         let mut memo: HashMap<u32, u32> = HashMap::new();
         cnt!(self, substs);
+        if self.sw_bsub {
+            // substV as proved (PROOF-ARCH 17.1): pure at the root too; the `vd <= l` shortcut
+            // and the per-call memo are refinements of the pure function
+            return self.subst_go(v, x, a, l, &mut memo);
+        }
         if self.sw_subst == 2 {
             // variant A: beta only at the root (the head of the type); below it a spine whose
             // head became a lambda or a thunk stays an unreduced ("raw") spine
@@ -2685,6 +2703,9 @@ impl Nm {
             V_VAR => {
                 // a variable above `x` whose type mentions `x` would be renamed by this; no such
                 // variable can occur in a type computed at a canonical variable (PO-1)
+                if self.sw_bsub {
+                    return Ok(v);
+                }
                 return Err(internal("nm: subst under a dependent variable"));
             }
             V_APP => {

@@ -1,0 +1,459 @@
+//! nm conversion as proved (PROOF-ARCH section 14): `cv(a, b, ty)` with an optional type VALUE
+//! (`0` = none) in place of the flags `ST` / `UP` / `TY`.  Switch `NM_PROVED` (`sw_cp`).
+//! The rules that are not in the proved machine are behind the bits of `NM_XR` (`XR_*`).
+use super::tc::*;
+use super::*;
+
+pub const XR_UNIT: u32 = 1; // unit-like eta (S8)
+pub const XR_RECETA: u32 = 2; // recursor eta (S6)
+pub const XR_PSETA: u32 = 4; // structure eta against a partially applied constructor
+pub const XR_PROBE: u32 = 8; // Nat probes on open terms, the same-head attempt at abbreviations, `eagerReduce`
+pub const XR_SAME: u32 = 16; // closure congruence (`same_closure`)
+pub const XR_UF: u32 = 32; // union-find over untyped verdicts on closed values
+pub const XR_GUARD: u32 = 64; // projection out of a structure that may be a Prop
+pub const XR_SPLAZY: u32 = 128; // the telescope walk of a spine stops at the last differing pair
+pub const XR_TYNP: u32 = 256; // no `is_proof` at a query both of whose sides are types by their tag
+
+impl Nm {
+    #[inline]
+    fn pkey(a: u32, b: u32) -> u64 {
+        if a < b {
+            ((a as u64) << 32) | b as u64
+        } else {
+            ((b as u64) << 32) | a as u64
+        }
+    }
+    /// `convT`: `ty` is the type both sides are known to lie in, or 0.
+    pub fn cv(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        cnt!(self, conv_calls);
+        if self.sw_uf != 0 && self.find(a) == self.find(b) {
+            cnt!(self, conv_uf);
+            return Ok(true);
+        }
+        // pair caches: an untyped verdict (stored 1) holds at every type, a typed one (stored
+        // type id + 1) only at that type; one entry per pair
+        let key = Self::pkey(a, b);
+        let p = self.pos.get(key);
+        if p == 1 || (p != 0 && p == ty.wrapping_add(1)) {
+            cnt!(self, conv_pos);
+            return Ok(true);
+        }
+        if self.sw_neg && !self.eager {
+            let n = self.neg.get(key);
+            if n != 0 && n == ty.wrapping_add(1) {
+                cnt!(self, conv_neg);
+                return Ok(false);
+            }
+        }
+        if self.sw_trace > 0 {
+            eprintln!("NMT{:w$}cv ty={} {}  =?=  {}", "", ty, self.show(a, self.sw_trace), self.show(b, self.sw_trace), w = self.tdepth);
+            self.tdepth += 1;
+        }
+        let r = self.cv_main(a, b, ty);
+        if self.sw_trace > 0 {
+            self.tdepth -= 1;
+            eprintln!("NMT{:w$}-> {:?}", "", r.as_ref().ok(), w = self.tdepth);
+        }
+        let r = r?;
+        if self.tag(a) == V_LAMTY || self.tag(b) == V_LAMTY {
+            return Ok(r);
+        }
+        if r {
+            cnt!(self, conv_true);
+            if p != 1 {
+                self.pos.put(key, ty.wrapping_add(1));
+            }
+            if self.sw_uf == 1 && ty == 0 && self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0 {
+                self.union(a, b);
+            }
+        } else {
+            cnt!(self, conv_false);
+            if !self.eager {
+                self.neg.put(key, ty.wrapping_add(1));
+            }
+        }
+        Ok(r)
+    }
+    fn cv_main(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
+        let (ta, tb) = (self.tag(a), self.tag(b));
+        if ta == V_LAMTY || tb == V_LAMTY {
+            return self.conv_lamty(a, b);
+        }
+        if self.sw_xr & XR_SAME != 0 && self.same_closure(a, b)? {
+            cnt!(self, conv_quick);
+            return Ok(true);
+        }
+        // one-sided proof irrelevance on the unreduced left side, in every mode
+        let skip = self.sw_xr & XR_TYNP != 0 && (ta == V_SORT || ta == V_PI) && (tb == V_SORT || tb == V_PI);
+        if !skip && self.is_proof(a)? {
+            return Ok(true);
+        }
+        let a1 = self.whnf_core(a, true)?;
+        let b1 = self.whnf_core(b, true)?;
+        if a1 == b1 || (self.sw_uf != 0 && (a1 != a || b1 != b) && self.find(a1) == self.find(b1)) {
+            cnt!(self, conv_quick);
+            return Ok(true);
+        }
+        self.cv_lazy(a1, b1, ty)
+    }
+    /// `convPi`: domains, then codomains at one fresh variable; untyped.
+    fn cv_pi(&mut self, a: u32, b: u32) -> R<bool> {
+        let da = self.pi_dom(a)?;
+        let db = self.pi_dom(b)?;
+        if !self.cv(da, db, 0)? {
+            return Ok(false);
+        }
+        cnt!(self, binders);
+        let x = self.fresh(self.vd(a).max(self.vd(b)), db);
+        let ca = self.pi_cod(a, x)?;
+        let cb = self.pi_cod(b, x)?;
+        self.cv(ca, cb, 0)
+    }
+    /// `lamRule`: typed = `extRule` (lambda congruence and eta at once); untyped = `convUM`.
+    fn lam_rule(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
+        if ty == 0 {
+            self.pv[PV_CONVU] += 1;
+            return self.conv_u(a, b);
+        }
+        self.pv[PV_EXT] += 1;
+        let w = if self.tag(ty) == V_PI { ty } else { self.whnf(ty)? };
+        if self.tag(w) != V_PI {
+            return Err(CheckError::Invalid(code_points(&crate::arena::core::M_FN)));
+        }
+        let d = self.pi_dom(w)?;
+        cnt!(self, binders);
+        let x = self.fresh(self.vd(a).max(self.vd(b)).max(self.vd(ty)), d);
+        let a2 = self.apply(a, x)?;
+        let b2 = self.apply(b, x)?;
+        let c = self.pi_cod(w, x)?;
+        self.cv(a2, b2, c)
+    }
+    /// `convUStep`: an untyped comparison that met a lambda.
+    fn conv_u(&mut self, a: u32, b: u32) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let ta = self.infer_val(a)?;
+        let tb = self.infer_val(b)?;
+        let (la, lb) = (self.tag(ta) == V_LAMTY, self.tag(tb) == V_LAMTY);
+        if !la {
+            if ta != tb && !self.check_ty(self.vd(b), tb, ta)? {
+                return Ok(false);
+            }
+            return self.cv(a, b, ta);
+        }
+        if !lb {
+            if !self.check_lam(self.vd(a), ta, tb)? {
+                return Ok(false);
+            }
+            return self.cv(a, b, tb);
+        }
+        // both are (equal to) lambda closures: `lamsRule` on the closures the types name
+        let (xa, xb) = (self.vals[ta as usize], self.vals[tb as usize]);
+        let (na, nb) = (self.nd[xa.a as usize], self.nd[xb.a as usize]);
+        let da = self.eval(na.a, xa.b)?;
+        let db = self.eval(nb.a, xb.b)?;
+        if !self.cv(da, db, 0)? {
+            return Ok(false);
+        }
+        cnt!(self, binders);
+        let x = self.fresh(xa.vd.max(xb.vd), db);
+        let fa = self.open(na.b, xa.b, x)?;
+        let fb = self.open(nb.b, xb.b, x)?;
+        let ba = self.eval(na.b, fa)?;
+        let bb = self.eval(nb.b, fb)?;
+        self.conv_u(ba, bb)
+    }
+    /// `headOk`.
+    fn head_ok(&mut self, ha: u32, hb: u32) -> R<bool> {
+        if ha == hb {
+            return Ok(true);
+        }
+        let (va, vb) = (self.vals[ha as usize], self.vals[hb as usize]);
+        if va.tag == V_CONST && vb.tag == V_CONST {
+            Ok(va.a == vb.a && self.lvs_eq(va.b, vb.b))
+        } else if va.tag == V_PROJ && vb.tag == V_PROJ && va.head == vb.head && va.a == vb.a {
+            self.cv(va.b, vb.b, 0)
+        } else {
+            Ok(false)
+        }
+    }
+    /// `appRule`: same-head spines; the arguments left to right, each pair at the domain of
+    /// the head's type walked along the first spine's arguments (`spineT`); untyped where the
+    /// type is no Pi or the head has no type value (`convArgs`).
+    pub fn app_rule(&mut self, a: u32, b: u32) -> R<bool> {
+        let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
+        if xa.tag != V_APP || xb.tag != V_APP || xa.nargs != xb.nargs {
+            return Ok(false);
+        }
+        if !self.head_ok(xa.head, xb.head)? {
+            return Ok(false);
+        }
+        let n = xa.nargs as usize;
+        let (oa, ob) = (xa.a as usize, xb.a as usize);
+        // XR_SPLAZY: the walk is needed only up to the last pair that differs
+        let mut last = n;
+        if self.sw_xr & XR_SPLAZY != 0 {
+            while last > 0 && self.sp[oa + last - 1] == self.sp[ob + last - 1] {
+                last -= 1;
+            }
+            if last == 0 {
+                return Ok(true);
+            }
+        }
+        self.pv[PV_SPINE] += 1;
+        let mut t = self.infer_val(xa.head)?;
+        let mut typed = self.tag(t) != V_LAMTY;
+        for k in 0..last {
+            let (p, q) = (self.sp[oa + k], self.sp[ob + k]);
+            if typed {
+                let w = if self.tag(t) == V_PI { t } else { self.whnf(t)? };
+                if self.tag(w) == V_PI {
+                    self.pv[PV_SPINE_STEP] += 1;
+                    if p != q {
+                        let d = self.pi_dom(w)?;
+                        if !self.cv(p, q, d)? {
+                            return Ok(false);
+                        }
+                    }
+                    if k + 1 < last {
+                        t = self.pi_cod(w, p)?;
+                    }
+                    continue;
+                }
+                typed = false;
+            }
+            if p != q && !self.cv(p, q, 0)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// `setaRule` (S7 as proved): `a` a fully applied constructor of an eta family.
+    fn seta_rule(&mut self, a: u32, b: u32) -> R<bool> {
+        let h = self.vals[self.head_of(a) as usize];
+        if h.tag != V_CONST || self.kind(h.a)? != K_CTOR {
+            return Ok(false);
+        }
+        let (cnp, cnf) = {
+            let ci = &self.cinfo[h.a as usize];
+            (ci.cnp, ci.cnf)
+        };
+        if self.nargs(a) != cnp + cnf {
+            if self.sw_xr & XR_PSETA != 0 {
+                let r = self.try_seta(a, b)?;
+                if r {
+                    self.pv[PV_X_PSETA] += 1;
+                }
+                return Ok(r);
+            }
+            return Ok(false);
+        }
+        let tb = self.infer_val(b)?;
+        // `neverPi`: the type value must not be Pi-like before reduction
+        let xt = self.vals[tb as usize];
+        let never_pi = match xt.tag {
+            V_PI | V_LAMTY => false,
+            V_THUNK => {
+                let t = self.nd[xt.a as usize].tag;
+                t == N_APP || t == N_LET
+            }
+            V_APP => xt.nargs > 0,
+            _ => true,
+        };
+        if !never_pi {
+            return Ok(false);
+        }
+        let wtb = self.whnf(tb)?;
+        self.seta_with(a, b, wtb)
+    }
+    /// `lazyM`.
+    fn cv_lazy(&mut self, mut a: u32, mut b: u32, ty: u32) -> R<bool> {
+        let probe = self.sw_xr & XR_PROBE != 0;
+        loop {
+            cnt!(self, conv_lazy_steps);
+            if a == b {
+                return Ok(true);
+            }
+            let (ta, tb) = (self.tag(a), self.tag(b));
+            if ta == V_SORT && tb == V_SORT {
+                let (x, y) = (self.vals[a as usize].a, self.vals[b as usize].a);
+                return Ok(self.lv_eq(x, y));
+            }
+            if ta == V_PI && tb == V_PI {
+                return self.cv_pi(a, b);
+            }
+            if ta == V_LAM && tb == V_LAM {
+                return self.lam_rule(a, b, ty);
+            }
+            if (Self::is_lit_tag(ta) && Self::is_lit_tag(tb)) || (ta == V_STR && tb == V_STR) || (ta == V_BYTES && tb == V_BYTES) {
+                return Ok(false);
+            }
+            if self.fe().nat_lit && (Self::is_lit_tag(ta) || Self::is_lit_tag(tb)) {
+                if self.nat_zero_like(a) && self.nat_zero_like(b) {
+                    return Ok(true);
+                }
+                if let Some(pa) = self.nat_pred_of(a) {
+                    if let Some(pb) = self.nat_pred_of(b) {
+                        return self.cv(pa, pb, 0);
+                    }
+                }
+            }
+            if (probe && self.eager) || (self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0) {
+                if let Some(a2) = self.reduce_nat(a)? {
+                    a = self.whnf_core(a2, true)?;
+                    continue;
+                }
+                if let Some(b2) = self.reduce_nat(b)? {
+                    b = self.whnf_core(b2, true)?;
+                    continue;
+                }
+            } else if probe && self.sw_natopen != 0 {
+                let (ca, cb) = (self.vals[a as usize].vd == 0, self.vals[b as usize].vd == 0);
+                let ra = if ca {
+                    self.reduce_nat(a)?
+                } else if Self::is_lit_tag(tb) {
+                    let r = self.reduce_nat_probe(a)?;
+                    if r.is_some() {
+                        self.pv[PV_X_PROBE] += 1;
+                    }
+                    r
+                } else {
+                    None
+                };
+                if let Some(a2) = ra {
+                    a = self.whnf_core(a2, true)?;
+                    continue;
+                }
+                let rb = if cb {
+                    self.reduce_nat(b)?
+                } else if Self::is_lit_tag(ta) {
+                    let r = self.reduce_nat_probe(b)?;
+                    if r.is_some() {
+                        self.pv[PV_X_PROBE] += 1;
+                    }
+                    r
+                } else {
+                    None
+                };
+                if let Some(b2) = rb {
+                    b = self.whnf_core(b2, true)?;
+                    continue;
+                }
+            }
+            let ua = self.unfoldable(a)?;
+            let ub = self.unfoldable(b)?;
+            match (ua, ub) {
+                (None, None) => break,
+                (Some(_), None) => {
+                    if let Some(b2) = self.one_sided(b, a)? {
+                        b = b2;
+                    } else {
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                    }
+                }
+                (None, Some(_)) => {
+                    if let Some(a2) = self.one_sided(a, b)? {
+                        a = a2;
+                    } else {
+                        let x = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(x, true)?;
+                    }
+                }
+                (Some((ra, reg, ca)), Some((rb, _, cb))) => {
+                    if ra > rb {
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                    } else if ra < rb {
+                        let x = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(x, true)?;
+                    } else {
+                        if ca == cb && (reg || (probe && self.sw_abbrev != 0)) && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
+                            let key = Self::pkey(a, b);
+                            if self.spf.get(key) == 0 {
+                                cnt!(self, conv_spine);
+                                let ok = if reg {
+                                    self.app_rule(a, b)?
+                                } else if self.fuel != u64::MAX {
+                                    self.app_rule(a, b)?
+                                } else {
+                                    self.fuel = self.sw_abbrev;
+                                    let r = self.app_rule(a, b);
+                                    self.fuel = u64::MAX;
+                                    match r {
+                                        Err(_) if self.probe_out => {
+                                            self.probe_out = false;
+                                            false
+                                        }
+                                        r => {
+                                            let r = r?;
+                                            if r {
+                                                self.pv[PV_X_ABBREV] += 1;
+                                            }
+                                            r
+                                        }
+                                    }
+                                };
+                                if ok {
+                                    cnt!(self, conv_spine_ok);
+                                    return Ok(true);
+                                }
+                                self.spf.put(key, 1);
+                            }
+                        }
+                        let x = self.unfold(a)?.unwrap();
+                        a = self.whnf_core(x, true)?;
+                        let y = self.unfold(b)?.unwrap();
+                        b = self.whnf_core(y, true)?;
+                    }
+                }
+            }
+            if self.sw_uf != 0 && self.find(a) == self.find(b) {
+                return Ok(true);
+            }
+        }
+        // the stuck phase
+        cnt!(self, conv_stuck);
+        let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
+        if (xa.tag == V_CONST && xb.tag == V_CONST) || (xa.tag == V_PROJ && xb.tag == V_PROJ) {
+            if self.head_ok(a, b)? {
+                return Ok(true);
+            }
+        }
+        let a2 = self.whnf_core(a, false)?;
+        let b2 = self.whnf_core(b, false)?;
+        if a2 != a || b2 != b {
+            return self.cv(a2, b2, ty);
+        }
+        if self.app_rule(a, b)? {
+            return Ok(true);
+        }
+        let eta_tag = |t: u8| t == V_APP || t == V_CONST || t == V_VAR || t == V_PROJ;
+        if (xa.tag == V_LAM && eta_tag(xb.tag)) || (xb.tag == V_LAM && eta_tag(xa.tag)) {
+            cnt!(self, conv_eta);
+            if self.lam_rule(a, b, ty)? {
+                return Ok(true);
+            }
+        }
+        if self.sw_xr & XR_RECETA != 0 {
+            let fl = if ty != 0 { ST } else { 0 };
+            if self.try_receta(a, b, fl)? || self.try_receta(b, a, fl)? {
+                self.pv[PV_X_RECETA] += 1;
+                return Ok(true);
+            }
+        }
+        if self.seta_rule(a, b)? || self.seta_rule(b, a)? {
+            cnt!(self, conv_seta);
+            return Ok(true);
+        }
+        if self.sw_xr & XR_UNIT != 0 && xa.tag != V_SORT && xa.tag != V_PI && self.try_unit(a, b)? {
+            self.pv[PV_X_UNIT] += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

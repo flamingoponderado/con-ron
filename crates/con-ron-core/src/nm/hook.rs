@@ -241,8 +241,8 @@ pub fn report() {
         "NM switches on={} lamty={} iota={} kty={} pi1={} pifast={} uf={} retain={} trim={} neg={} flush={}",
         m.on, m.sw_lamty, m.sw_iota, m.sw_kty, m.sw_pi1, m.sw_pifast, m.sw_uf, m.sw_retain, m.sw_trim, m.sw_neg, m.flush_limit
     );
-    eprintln!("NM proved={} iograde={} pclass={} blet={} subst={} ltx={}", m.sw_proved, m.sw_io, m.sw_pclass, m.sw_blet, m.sw_subst, m.sw_ltx);
-    for (i, nm) in ["guard_prop_eval", "guard_prop_use", "proj_typed", "lamty_both", "lamty_conv", "chk_lam", "chk_lam_deep", "lamty_applied", "lamty_infer", "proof_lamty", "rescue_lamty", "blet", "is_proof_full", "guard_eval"].iter().enumerate() {
+    eprintln!("NM proved={} cp={} xr={} iograde={} pclass={} uf={} blet={} subst={} ltx={}", m.sw_proved, m.sw_cp, m.sw_xr, m.sw_io, m.sw_pclass, m.sw_uf, m.sw_blet, m.sw_subst, m.sw_ltx);
+    for (i, nm) in ["guard_prop_eval", "guard_prop_use", "proj_typed", "lamty_both", "lamty_conv", "chk_lam", "chk_lam_deep", "lamty_applied", "lamty_infer", "proof_lamty", "rescue_lamty", "blet", "is_proof_full", "guard_eval", "conv_u", "ext_rule", "spine_walks", "spine_steps", "x_unit_eta", "x_rec_eta", "x_partial_seta", "x_nat_probe", "x_abbrev_spine", "x_same_closure", "x_uf_hit", "x_ty_flag", "x_io_val", "x_io_node", "x_eager", "x_st_pos"].iter().enumerate() {
         eprintln!("NMPV {:<18} {}", nm, m.pv[i]);
     }
     e("ns_in_nm", unsafe { NM_NS });

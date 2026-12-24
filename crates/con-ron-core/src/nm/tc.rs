@@ -124,14 +124,14 @@ impl Nm {
         let f2 = self.open(body, v.b, x)?;
         self.infer_at(body, f2, IO_BETA)
     }
-    fn nat_type(&mut self) -> R<u32> {
+    pub fn nat_type(&mut self) -> R<u32> {
         if !self.fe().nat_lit {
             return Err(inv(&M_NAT));
         }
         let c = self.p.nat;
         Ok(self.mk_const(c, 0))
     }
-    fn str_type(&mut self) -> R<u32> {
+    pub fn str_type(&mut self) -> R<u32> {
         if self.str_lit_stored()? && self.str_table_ok()? {
             let c = self.p.string;
             Ok(self.mk_const(c, 0))
@@ -139,7 +139,7 @@ impl Nm {
             Err(CheckError::NotImplemented(code_points(&M_STR)))
         }
     }
-    fn bytes_type(&mut self) -> R<u32> {
+    pub fn bytes_type(&mut self) -> R<u32> {
         if self.byte_lit_stored()? && self.byte_table_ok()? {
             let c = self.p.byte_array;
             Ok(self.mk_const(c, 0))
@@ -147,7 +147,7 @@ impl Nm {
             Err(CheckError::NotImplemented(code_points(&M_BYTES)))
         }
     }
-    fn big_type(&mut self, i: u32) -> R<u32> {
+    pub fn big_type(&mut self, i: u32) -> R<u32> {
         if !self.fe().nat_lit {
             return Err(inv(&M_NAT));
         }
@@ -175,7 +175,7 @@ impl Nm {
         let fr = self.fr_root(inst);
         self.eval(ty, fr)
     }
-    fn is_eager_node(&self, a: u32) -> bool {
+    pub fn is_eager_node(&self, a: u32) -> bool {
         let n = self.nd[a as usize];
         if n.tag != N_APP {
             return false;
@@ -221,6 +221,9 @@ impl Nm {
                     return Ok(r >> 1);
                 }
                 cnt!(self, ty_miss);
+                if !full {
+                    self.pv[PV_X_IONODE] += 1;
+                }
                 let t = match nd.tag {
                     N_APP => self.infer_app(n, f, full)?,
                     N_LAM => {
@@ -282,10 +285,11 @@ impl Nm {
 
     /// The application rule's argument check: `ta` (type of the argument node `a`) against the domain `d`.
     #[inline]
-    fn check_arg(&mut self, a: u32, f: u32, ta: u32, d: u32) -> R<()> {
+    pub fn check_arg(&mut self, a: u32, f: u32, ta: u32, d: u32) -> R<()> {
         if ta != d {
             let saved = self.eager;
-            if self.is_eager_node(a) {
+            if self.is_eager_node(a) && (!self.sw_cp || self.sw_xr & super::cp::XR_PROBE != 0) {
+                self.pv[PV_X_EAGER] += 1;
                 self.eager = true;
             }
             let i0 = if self.conv_depth == 0 { super::hook::instr_now() } else { 0 };
@@ -395,7 +399,7 @@ impl Nm {
         }
     }
     /// A lambda type met by conversion (a caller outside the proved inference rules).
-    fn conv_lamty(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn conv_lamty(&mut self, a: u32, b: u32) -> R<bool> {
         let (ta, tb) = (self.tag(a), self.tag(b));
         if ta == V_LAMTY && tb == V_LAMTY {
             self.pv[PV_LT_BOTH] += 1;
@@ -409,7 +413,7 @@ impl Nm {
         }
     }
     /// One application step at a type VALUE `ft` (weak-head normalised to a Pi-like value).
-    fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool) -> R<u32> {
+    pub fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool) -> R<u32> {
         let w = self.ensure_pi(ft)?;
         if full {
             let ta = self.infer(a, f, true)?;
@@ -423,7 +427,7 @@ impl Nm {
     }
     /// The type of the application spine `n` under `f`.  The function type is walked as a
     /// telescope `(Pi node, frame, pending arguments)`: no Pi closure is made per argument.
-    fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
+    pub fn infer_app(&mut self, n: u32, f: u32, full: bool) -> R<u32> {
         let mut buf = [0u32; 16];
         let mut big: Vec<u32> = Vec::new();
         let mut cnt = 0usize;
@@ -533,7 +537,7 @@ impl Nm {
         self.eval(body, fr)
     }
 
-    fn check_proj_guard(&mut self, hval: u32, t: u32, us: u32, idx: u32) -> R<()> {
+    pub fn check_proj_guard(&mut self, hval: u32, t: u32, us: u32, idx: u32) -> R<()> {
         let key = ((hval as u64) << 32) | (idx as u64 + 1);
         self.pv[PV_GUARD_ALL] += 1;
         let g0 = self.guard_ok.get(key);
@@ -583,6 +587,10 @@ impl Nm {
         if let Some(gs) = gs {
             self.pv[PV_GUARD_EVAL] += 1;
             self.pv[PV_GUARD_USE] += 1;
+            if self.sw_cp && self.sw_xr & super::cp::XR_GUARD == 0 {
+                // the proved machine shows no rows: a projection out of a structure that may be a Prop is an error
+                return Err(inv(&M_PROP));
+            }
             let (ctor, np) = {
                 let tb = self.cinfo[t as usize].tbl.as_ref().unwrap();
                 (tb.ctor, tb.np)
@@ -712,6 +720,7 @@ impl Nm {
             return Ok(m);
         }
         cnt!(self, tyv_miss);
+        self.pv[PV_X_IOVAL] += 1;
         let x = self.vals[v as usize];
         let t = match x.tag {
             V_SORT => {
@@ -816,7 +825,7 @@ impl Nm {
     }
 
     // ---- stored-data readers (con-leche PropRead): 1 = a proof, 2 = not a proof, 0 = unknown
-    fn zclass(&self, l: u32) -> u8 {
+    pub fn zclass(&self, l: u32) -> u8 {
         match self.zeroness(l) {
             None => 2,
             Some(ps) => {
@@ -831,7 +840,7 @@ impl Nm {
         }
     }
     /// The class of the members of `I.{ls} a_1 .. a_n` (a type former applied to n arguments).
-    fn head_type_class(&mut self, i: u32, ls: u32, n: u32) -> R<u8> {
+    pub fn head_type_class(&mut self, i: u32, ls: u32, n: u32) -> R<u8> {
         if self.kind(i)? == K_NONE {
             return Ok(0);
         }
@@ -863,7 +872,7 @@ impl Nm {
     }
     /// The class of the members of the type `t` (a node under level instance `inst`);
     /// bound variables below `d` are the telescope `root`'s, the rest are read in `fr` (0: none).
-    fn type_class_node(&mut self, root: u32, mut t: u32, inst: u32, fr: u32) -> R<u8> {
+    pub fn type_class_node(&mut self, root: u32, mut t: u32, inst: u32, fr: u32) -> R<u8> {
         let mut d = 0u32;
         while self.nd[t as usize].tag == N_PI {
             t = self.nd[t as usize].b;
@@ -917,7 +926,7 @@ impl Nm {
         }
     }
     /// The class of the members of `v a_1 .. a_n`, `v` a value that is a type former.
-    fn applied_type_class(&mut self, v: u32, n: u32) -> R<u8> {
+    pub fn applied_type_class(&mut self, v: u32, n: u32) -> R<u8> {
         let x = self.vals[v as usize];
         match x.tag {
             V_CONST => self.head_type_class(x.a, x.b, n),
@@ -939,7 +948,7 @@ impl Nm {
         }
     }
     /// A variable of type `ty` applied to n arguments is a type; the class of its members.
-    fn var_applied_class(&mut self, ty: u32, n: u32) -> R<u8> {
+    pub fn var_applied_class(&mut self, ty: u32, n: u32) -> R<u8> {
         let x = self.vals[ty as usize];
         if x.tag == V_SORT && n == 0 {
             return Ok(self.zclass_sort_members(x.a));
@@ -961,12 +970,12 @@ impl Nm {
         Ok(self.zclass(l))
     }
     #[inline]
-    fn zclass_sort_members(&self, l: u32) -> u8 {
+    pub fn zclass_sort_members(&self, l: u32) -> u8 {
         // a variable `A : Sort l`: its members are proofs iff l is zero
         self.zclass(l)
     }
     /// The class of a term whose syntactic head is in node `n` under `fr`.
-    fn term_class_node(&mut self, mut n: u32, fr: u32) -> R<u8> {
+    pub fn term_class_node(&mut self, mut n: u32, fr: u32) -> R<u8> {
         let mut d = 0u32;
         loop {
             let nd = self.nd[n as usize];
@@ -1000,7 +1009,7 @@ impl Nm {
             }
         }
     }
-    fn proj_class(&mut self, s: u32, i: u32) -> R<u8> {
+    pub fn proj_class(&mut self, s: u32, i: u32) -> R<u8> {
         if !self.tbl(s)? {
             return Ok(0);
         }
@@ -1035,7 +1044,7 @@ impl Nm {
         Ok(0)
     }
     /// The class of `c.{us} args` at any arity, from `c`'s stored type.
-    fn const_class(&mut self, c: u32, us: u32) -> R<u8> {
+    pub fn const_class(&mut self, c: u32, us: u32) -> R<u8> {
         if self.kind(c)? == K_NONE {
             return Ok(0);
         }
@@ -1128,13 +1137,13 @@ impl Nm {
         self.vals[v as usize].flags |= if r { VF_PRF | VF_PRFT } else { VF_PRF };
         Ok(r)
     }
-    fn is_proof_full0(&mut self, v: u32) -> R<bool> {
+    pub fn is_proof_full0(&mut self, v: u32) -> R<bool> {
         ctx!("is_proof_full0", v, 0);
         let r = self.is_proof_full0_x(v);
         ctx_pop!();
         r
     }
-    fn is_proof_full0_x(&mut self, v: u32) -> R<bool> {
+    pub fn is_proof_full0_x(&mut self, v: u32) -> R<bool> {
         let t = self.infer_val_full(v)?;
         if self.tag(t) == V_LAMTY {
             self.pv[PV_PROOF_LT] += 1;
@@ -1200,7 +1209,7 @@ impl Nm {
         self.conv_t(a, b, TYF)
     }
     #[inline]
-    fn uf_eq(&mut self, a: u32, b: u32) -> bool {
+    pub fn uf_eq(&mut self, a: u32, b: u32) -> bool {
         if a == b {
             return true;
         }
@@ -1214,14 +1223,21 @@ impl Nm {
         if a == b {
             return Ok(true);
         }
+        if self.sw_cp {
+            return self.cv(a, b, 0);
+        }
         cnt!(self, conv_calls);
         if self.sw_uf != 0 && self.find(a) == self.find(b) {
             cnt!(self, conv_uf);
+            self.pv[PV_X_UF] += 1;
             return Ok(true);
         }
         let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
         let p = self.pos.get(key);
         if p == 2 || (p == 1 && fl & ST != 0) {
+            if p == 1 {
+                self.pv[PV_X_ST] += 1;
+            }
             cnt!(self, conv_pos);
             return Ok(true);
         }
@@ -1285,7 +1301,7 @@ impl Nm {
     }
 
     /// Same code under frames whose entries are convertible.
-    fn same_closure(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn same_closure(&mut self, a: u32, b: u32) -> R<bool> {
         let x = self.vals[a as usize];
         let y = self.vals[b as usize];
         if x.tag != y.tag {
@@ -1361,6 +1377,13 @@ impl Nm {
                 continue;
             }
             cnt!(self, same_ty);
+            if self.sw_cp {
+                // untyped; a lambda on either side goes through the unconditional comparison
+                if !self.cv(p, q, 0)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             let r = self.infer_val(p);
             let tp = match self.soft(r)? {
                 Some(t) => t,
@@ -1371,21 +1394,25 @@ impl Nm {
                 Some(t) => t,
                 None => return Ok(false),
             };
-            if !self.conv_ty(tp, tq)? || !self.conv_t(p, q, ST)? {
+            if !self.conv_ty(tp, tq)? {
+                return Ok(false);
+            }
+            if !(if self.sw_cp { self.cv(p, q, tp)? } else { self.conv_t(p, q, ST)? }) {
                 return Ok(false);
             }
         }
         cnt!(self, same_ok);
+        self.pv[PV_X_SAME] += 1;
         Ok(true)
     }
 
-    fn conv_main(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+    pub fn conv_main(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         ctx!("conv_main", a, b);
         let r = self.conv_main_x(a, b, fl);
         ctx_pop!();
         r
     }
-    fn conv_main_x(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+    pub fn conv_main_x(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         if self.sw_proved && (self.tag(a) == V_LAMTY || self.tag(b) == V_LAMTY) {
             return self.conv_lamty(a, b);
         }
@@ -1398,6 +1425,7 @@ impl Nm {
             let r = self.is_proof(a);
             self.soft(r)? == Some(true)
         } else {
+            self.pv[PV_X_TY] += 1;
             false
         };
         if pr {
@@ -1418,14 +1446,14 @@ impl Nm {
     }
 
     #[inline]
-    fn is_lit_tag(t: u8) -> bool {
+    pub fn is_lit_tag(t: u8) -> bool {
         t == V_NAT || t == V_BIG
     }
-    fn nat_zero_like(&self, v: u32) -> bool {
+    pub fn nat_zero_like(&self, v: u32) -> bool {
         let x = &self.vals[v as usize];
         (x.tag == V_NAT && x.a == 0) || (x.tag == V_CONST && x.a == self.p.nat_zero && x.b == 0)
     }
-    fn nat_pred_of(&mut self, v: u32) -> Option<u32> {
+    pub fn nat_pred_of(&mut self, v: u32) -> Option<u32> {
         let x = self.vals[v as usize];
         match x.tag {
             V_NAT if x.a > 0 => Some(self.intern(V_NAT, x.a - 1, 0, 0)),
@@ -1445,7 +1473,7 @@ impl Nm {
         }
     }
 
-    fn arg_flags(&mut self, a: u32, fl: u8) -> R<u8> {
+    pub fn arg_flags(&mut self, a: u32, fl: u8) -> R<u8> {
         let h = self.vals[self.head_of(a) as usize];
         let st = match h.tag {
             V_VAR => true,
@@ -1462,7 +1490,7 @@ impl Nm {
         Ok(r)
     }
     /// Pairwise comparison of two spines' arguments (same count).
-    fn args_conv(&mut self, a: u32, b: u32, fl: u8, rev: bool) -> R<bool> {
+    pub fn args_conv(&mut self, a: u32, b: u32, fl: u8, rev: bool) -> R<bool> {
         if self.nargs(a) != self.nargs(b) {
             return Ok(false);
         }
@@ -1481,7 +1509,7 @@ impl Nm {
         self.args_conv_fwd(a, b, af)
     }
     /// Same-head congruence under a step budget; running out of budget means "undecided" (false).
-    fn args_conv_probe(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+    pub fn args_conv_probe(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         if self.fuel != u64::MAX {
             return self.args_conv(a, b, fl, self.sw_prev);
         }
@@ -1497,7 +1525,7 @@ impl Nm {
             r => r,
         }
     }
-    fn args_conv_fwd(&mut self, x: u32, y: u32, af: u8) -> R<bool> {
+    pub fn args_conv_fwd(&mut self, x: u32, y: u32, af: u8) -> R<bool> {
         if x == y {
             return Ok(true);
         }
@@ -1514,7 +1542,7 @@ impl Nm {
 
     /// The stuck side of a one-sided delta step: a String literal against `String.ofList _`
     /// expands; a projection-headed term gets the full whnf-core.
-    fn one_sided(&mut self, s: u32, u: u32) -> R<Option<u32>> {
+    pub fn one_sided(&mut self, s: u32, u: u32) -> R<Option<u32>> {
         let xs = self.vals[s as usize];
         if xs.tag == V_STR {
             let xu = self.vals[u as usize];
@@ -1543,7 +1571,7 @@ impl Nm {
         Ok(None)
     }
 
-    fn lazy_delta(&mut self, mut a: u32, mut b: u32, fl: u8) -> R<bool> {
+    pub fn lazy_delta(&mut self, mut a: u32, mut b: u32, fl: u8) -> R<bool> {
         loop {
             cnt!(self, conv_lazy_steps);
             let (ta, tb) = (self.tag(a), self.tag(b));
@@ -1593,7 +1621,11 @@ impl Nm {
                 let ra = if ca {
                     self.reduce_nat(a)?
                 } else if Self::is_lit_tag(tb) {
-                    self.reduce_nat_probe(a)?
+                    let r = self.reduce_nat_probe(a)?;
+                    if r.is_some() {
+                        self.pv[PV_X_PROBE] += 1;
+                    }
+                    r
                 } else {
                     None
                 };
@@ -1607,7 +1639,11 @@ impl Nm {
                 let rb = if cb {
                     self.reduce_nat(b)?
                 } else if Self::is_lit_tag(ta) {
-                    self.reduce_nat_probe(b)?
+                    let r = self.reduce_nat_probe(b)?;
+                    if r.is_some() {
+                        self.pv[PV_X_PROBE] += 1;
+                    }
+                    r
                 } else {
                     None
                 };
@@ -1664,6 +1700,9 @@ impl Nm {
                                 cnt!(self, conv_spine);
                                 let (la, lb) = (self.vals[self.head_of(a) as usize].b, self.vals[self.head_of(b) as usize].b);
                                 if self.lvs_eq(la, lb) && (if reg { self.args_conv(a, b, fl, self.sw_rrev)? } else { self.args_conv_probe(a, b, fl)? }) {
+                                    if !reg {
+                                        self.pv[PV_X_ABBREV] += 1;
+                                    }
                                     cnt!(self, conv_spine_ok);
                                     return Ok(true);
                                 }
@@ -1735,10 +1774,12 @@ impl Nm {
         }
         let r = self.try_receta(a, b, fl);
         if self.soft(r)? == Some(true) {
+            self.pv[PV_X_RECETA] += 1;
             return Ok(true);
         }
         let r = self.try_receta(b, a, fl);
         if self.soft(r)? == Some(true) {
+            self.pv[PV_X_RECETA] += 1;
             return Ok(true);
         }
         // structure eta
@@ -1756,13 +1797,14 @@ impl Nm {
             let r = self.try_unit(a, b);
             if self.soft(r)? == Some(true) {
                 cnt!(self, conv_unit);
+                self.pv[PV_X_UNIT] += 1;
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn conv_pi(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn conv_pi(&mut self, a: u32, b: u32) -> R<bool> {
         let da = self.pi_dom(a)?;
         let db = self.pi_dom(b)?;
         if !self.conv_t(da, db, TYF)? {
@@ -1775,7 +1817,7 @@ impl Nm {
         self.conv_t(ca, cb, TYF)
     }
 
-    fn conv_lam(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+    pub fn conv_lam(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         let (xa, xb) = (self.vals[a as usize], self.vals[b as usize]);
         let (na, nb) = (self.nd[xa.a as usize], self.nd[xb.a as usize]);
         let da = self.eval(na.a, xa.b)?;
@@ -1805,7 +1847,7 @@ impl Nm {
     }
 
     /// `lam` is a lambda, `o` a weak-head normal non-lambda.
-    fn try_eta(&mut self, lam: u32, o: u32, fl: u8) -> R<bool> {
+    pub fn try_eta(&mut self, lam: u32, o: u32, fl: u8) -> R<bool> {
         let xl = self.vals[lam as usize];
         let nl = self.nd[xl.a as usize];
         let ot = self.tag(o);
@@ -1845,7 +1887,7 @@ impl Nm {
     }
 
     /// Structure eta (`structEtaCert`): `a` is a constructor application of an eta family.
-    fn try_seta(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn try_seta(&mut self, a: u32, b: u32) -> R<bool> {
         let xa = self.vals[a as usize];
         let h = self.vals[self.head_of(a) as usize];
         if h.tag != V_CONST || self.kind(h.a)? != K_CTOR {
@@ -1885,9 +1927,13 @@ impl Nm {
         }
         let tb = self.infer_val(b)?;
         let wtb = self.whnf(tb)?;
-        self.seta_with(a, b, wtb)
+        let r = self.seta_with(a, b, wtb)?;
+        if r && !self.sw_cp {
+            self.pv[PV_X_PSETA] += 1;
+        }
+        Ok(r)
     }
-    fn seta_with(&mut self, a: u32, b: u32, wtb: u32) -> R<bool> {
+    pub fn seta_with(&mut self, a: u32, b: u32, wtb: u32) -> R<bool> {
         let h = self.vals[self.head_of(a) as usize];
         let th = self.vals[self.head_of(wtb) as usize];
         if th.tag != V_CONST || self.kind(th.a)? != K_IND || !self.tbl(th.a)? {
@@ -1929,7 +1975,7 @@ impl Nm {
 
     /// `is_unit_like`: a Pi into a unit-like type, or an eta family all of whose fields are
     /// propositions or unit-like.
-    fn unit_like(&mut self, t: u32, fuel: u32) -> R<bool> {
+    pub fn unit_like(&mut self, t: u32, fuel: u32) -> R<bool> {
         if fuel == 0 {
             return Ok(false);
         }
@@ -1983,7 +2029,7 @@ impl Nm {
         Ok(true)
     }
 
-    fn try_unit(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn try_unit(&mut self, a: u32, b: u32) -> R<bool> {
         let ta = self.infer_val(a)?;
         let wta = self.whnf(ta)?;
         if self.is_pi_like(wta) && self.tag(a) == V_LAM {
@@ -2001,7 +2047,7 @@ impl Nm {
     }
 
     /// Recursor eta (`recEtaCert`): `b` is a partially applied recursor (K, or major over an eta family).
-    fn try_receta(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+    pub fn try_receta(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
         if self.tag(a) == V_LAM {
             return Ok(false);
         }
@@ -2069,6 +2115,9 @@ impl Nm {
         }
         if fl & ST == 0 && !self.conv_ty(tg, tf)? {
             return Ok(false);
+        }
+        if self.sw_cp {
+            return self.cv(g, e, tf);
         }
         self.conv_t(g, e, ST | (fl & UP))
     }

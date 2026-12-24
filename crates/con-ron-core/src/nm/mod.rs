@@ -65,6 +65,7 @@ pub fn internal(s: &str) -> CheckError {
 
 pub mod red;
 pub mod tc;
+pub mod cp;
 pub mod hook;
 pub mod syn;
 pub mod fe;
@@ -377,6 +378,22 @@ pub const PV_RESCUE_LT: usize = 10; // a rescue met a major whose type is a lamb
 pub const PV_BLET: usize = 11; // beta-redexes typed like a let
 pub const PV_ISPROOF_FULL: usize = 12; // is_proof by full rows
 pub const PV_GUARD_EVAL0: usize = 13; // projection guard evaluated (memo miss), any structure
+pub const PV_CONVU: usize = 14; // untyped comparisons that met a lambda (convUM)
+pub const PV_EXT: usize = 15; // typed lambda rule (extRule)
+pub const PV_SPINE: usize = 16; // spine walks (appRule past the head check)
+pub const PV_SPINE_STEP: usize = 17; // ... telescope steps
+pub const PV_X_UNIT: usize = 18; // successes of rules outside the proved machine
+pub const PV_X_RECETA: usize = 19;
+pub const PV_X_PSETA: usize = 20;
+pub const PV_X_PROBE: usize = 21;
+pub const PV_X_ABBREV: usize = 22;
+pub const PV_X_SAME: usize = 23;
+pub const PV_X_UF: usize = 24;
+pub const PV_X_TY: usize = 25;
+pub const PV_X_IOVAL: usize = 26;
+pub const PV_X_IONODE: usize = 27;
+pub const PV_X_EAGER: usize = 28;
+pub const PV_X_ST: usize = 29;
 pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
 pub const V_APP: u8 = 11; // N-ary neutral: a=offset of the arguments in `sp`, b=last argument ; head, nargs
 pub const V_PROJ: u8 = 12; // a=struct cid, b=subject ; head=field index
@@ -699,7 +716,11 @@ pub struct Nm {
     /// NM_CHKMEMO: verdict memo of the lambda-against-Pi check
     pub sw_chkmemo: bool,
     /// always-on counters of rare events (see `PV_*`)
-    pub pv: [u64; 16],
+    pub pv: [u64; 32],
+    /// NM_PROVED: conversion as proved (`cp.rs`)
+    pub sw_cp: bool,
+    /// NM_XR: rules outside the proved machine (`cp::XR_*`)
+    pub sw_xr: u32,
     pub sw_lvf: bool,
     pub lvf_bits: u32,
     /// NM_CHECK: [LAMTY in frame, in far cell, as spine head, as spine argument, as variable type, as projection subject, in union-find, raw spines]
@@ -850,7 +871,9 @@ impl Nm {
             sw_pclass: std::env::var("NM_PCLASS").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 2 }),
             sw_blet: envb("NM_BLET", false),
             sw_chkmemo: envb("NM_CHKMEMO", false),
-            pv: [0; 16],
+            pv: [0; 32],
+            sw_cp: false,
+            sw_xr: 0xffff,
             cval: Vec::new(),
             linst_memo: Tab64::new(12),
             lsinst_memo: Tab64::new(12),
@@ -887,6 +910,25 @@ impl Nm {
             rt_end: 0,
             nps: Vec::new(),
         };
+        // NM_PROVED: 1 = exactly the proved machine; 2 = the proved rules with the rules
+        // outside it kept on (NM_XR), the cheap grade (NM_IOGRADE) and the readers (NM_PCLASS)
+        let pl = std::env::var("NM_PROVED").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        let has = |n: &str| std::env::var_os(n).is_some();
+        if pl >= 1 {
+            m.sw_cp = envb("NM_CP", true);
+            m.sw_xr = std::env::var("NM_XR").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if pl >= 2 { 0xffff } else { 0 });
+            if pl >= 2 {
+                if !has("NM_IOGRADE") {
+                    m.sw_io = 7;
+                }
+                if !has("NM_PCLASS") {
+                    m.sw_pclass = 2;
+                }
+            }
+            if m.sw_cp && !has("NM_UF") {
+                m.sw_uf = if m.sw_xr & cp::XR_UF != 0 { 1 } else { 0 };
+            }
+        }
         // level 0 = zero, list 0 = empty
         m.lv.push(Lv { tag: L_ZERO, flags: LF_ZERO, a: 0, b: 0 });
         m.lv_tree.push(None);

@@ -836,10 +836,11 @@ pub struct Nm {
     pub cc_hit: bool,
     /// measurement: the provable closure congruence also at an evaluated application with a recorded origin (node, frame)
     pub sw_samepa: bool,
+    pub dbg_bsub: u32,
     /// NM_PFULL: `is_proof` by full rows (0: round 6's cheap rows, for measurement)
     pub sw_pfull: bool,
     /// always-on counters of rare events (see `PV_*`)
-    pub pv: [u64; 34],
+    pub pv: [u64; 64],
     /// NM_PROVED: conversion as proved (`cp.rs`)
     pub sw_cp: bool,
     /// NM_XR: rules outside the proved machine (`cp::XR_*`)
@@ -883,6 +884,16 @@ pub struct Nm {
     pub guard_ok: Tab64,
     /// region memo of `check_lam`: (lambda type, Pi) -> (level << 1) | verdict
     pub chkm: Tab64,
+    pub sw_lsub: u8,
+    pub sw_samek: u32,
+    pub sw_orgty: bool,
+    pub sw_pair2: bool,
+    pub pd: Vec<u32>,
+    pub px: Tab64,
+    pub sw_orgb: u64,
+    pub lso: Tab64,
+    pub lsr: Vec<(u32, u32, u32)>,
+    pub lsp: Vec<(u32, u32)>,
     pub fbuf: Vec<u32>,
     pub eager: bool,
     pub c: Cnt,
@@ -1012,8 +1023,9 @@ impl Nm {
             cu_full: false,
             cc_hit: false,
             sw_samepa: envb("NM_SAMEPA", false),
+            dbg_bsub: std::env::var("NM_BSUBDIAG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
             sw_pfull: envb("NM_PFULL", true),
-            pv: [0; 34],
+            pv: [0; 64],
             sw_cp: false,
             sw_xr: 0xffff,
             cval: Vec::new(),
@@ -1043,6 +1055,16 @@ impl Nm {
             neg: Tab64::new(12),
             guard_ok: Tab64::new(8),
             chkm: Tab64::new(8),
+            sw_lsub: std::env::var("NM_LSUB").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0),
+            lso: Tab64::new(8),
+            sw_samek: std::env::var("NM_SAMEK").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+            sw_orgty: envb("NM_ORGTY", false),
+            sw_pair2: envb("NM_PAIR2", true),
+            pd: Vec::new(),
+            px: Tab64::new(8),
+            sw_orgb: std::env::var("NM_ORGB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+            lsr: Vec::new(),
+            lsp: Vec::new(),
             fbuf: Vec::new(),
             eager: false,
             c: Cnt::default(),
@@ -1071,13 +1093,25 @@ impl Nm {
             m.sw_cp = envb("NM_CP", true);
             // round 8: level 2 = round 7's Y with the rules proved since in their proved form
             // (no literal gate on the probe, extMore / unitRule in place of round 6's eta rules)
-            m.sw_xr = std::env::var("NM_XR").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if pl >= 2 { 0x7fff } else { 0 });
+            m.sw_xr = std::env::var("NM_XR").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if pl >= 2 { 0x7fff | cp::XR_UPRE } else { 0 });
             // round 8: level 1 = the machine proved at ~/cp-nm 2702321 (PROOF-ARCH 16): guard rows,
             // unit eta, extMore, Nat probe and abbreviation attempt under budget 32, no is_proof
             // at sort/Pi pairs, is_proof filter, cheap grade as proved at the proved sites,
             // check_lam memo keyed (closure, A)
+            // round 9: level 1 = the machine proved at ~/cp-nm 634b003 (PROOF-ARCH 18): F1/F2,
+            // the stored-data readers as proved (NM_PCLASS=3), the literal gate of the probe,
+            // the unit pre-test, closure congruence at a recorded origin (sameOrg)
             if pl == 1 && !has("NM_XR") {
-                m.sw_xr = 3407 | cp::XR_SAME;
+                m.sw_xr = 3407 | cp::XR_SAME | cp::XR_PGATE | cp::XR_UPRE | cp::XR_SPTEL;
+            }
+            if pl == 1 && !has("NM_PCLASS") {
+                m.sw_pclass = 3;
+            }
+            if pl == 1 && !has("NM_SAMEPA") {
+                m.sw_samepa = true;
+            }
+            if pl == 1 && !has("NM_ORGTY") {
+                m.sw_orgty = true;
             }
             if pl == 1 {
                 if !has("NM_BSUB") {
@@ -1088,7 +1122,7 @@ impl Nm {
                 }
             }
             if pl == 1 && !has("NM_IOGRADE") {
-                m.sw_io = 24;
+                m.sw_io = 56;
                 m.io_strict = true;
             }
             if !has("NM_CHKP") {
@@ -1154,6 +1188,11 @@ impl Nm {
         self.spf.clear();
         self.guard_ok.clear();
         self.chkm.clear();
+        self.pd.clear();
+        self.px.clear();
+        self.lso.clear();
+        self.lsr.clear();
+        self.lsp.clear();
         if self.sw_lvf {
             // round 6: the level-instantiation memos are region tables (their results are
             // interned levels and lists, so a lost entry is recomputed to the same id)
@@ -2699,6 +2738,7 @@ impl Nm {
             return Ok(r);
         }
         cnt!(self, subst_nodes);
+        self.pv[45] += 1;
         let r = match y.tag {
             V_VAR => {
                 // a variable above `x` whose type mentions `x` would be renamed by this; no such
@@ -2736,6 +2776,89 @@ impl Nm {
                     buf.push(self.subst_go(e, x, a, l, memo)?);
                 }
                 let far2 = self.subst_far(far, x, a, l, memo)?;
+                let f2 = self.fr_intern(inst, m, far2, &buf);
+                let r = self.intern(y.tag, y.a, f2, 0);
+                if y.tag == V_LAMTY && self.dbg_bsub != 0 && r != v {
+                    self.vals[r as usize].flags |= 64;
+                }
+                r
+            }
+            _ => v,
+        };
+        memo.insert(v, r);
+        Ok(r)
+    }
+    /// `substVs`: simultaneous substitution of values for variables BY LEVEL (`ps` = (level,
+    /// value) pairs with distinct levels); pure: no forcing, no beta, at the root either.
+    /// With one pair this is `substV` of PROOF-ARCH 17.1.  Refinements: a value whose `vd` is
+    /// at most the lowest level is returned as it is; a memo per call.
+    pub fn substm(&mut self, v: u32, ps: &[(u32, u32)]) -> R<u32> {
+        let mut lmin = u32::MAX;
+        for p in ps {
+            lmin = lmin.min(p.0);
+        }
+        if self.vals[v as usize].vd <= lmin {
+            return Ok(v);
+        }
+        cnt!(self, substs);
+        let mut memo: HashMap<u32, u32> = HashMap::new();
+        self.substm_go(v, ps, lmin, &mut memo)
+    }
+    fn substm_go(&mut self, v: u32, ps: &[(u32, u32)], lmin: u32, memo: &mut HashMap<u32, u32>) -> R<u32> {
+        let y = self.vals[v as usize];
+        if y.vd <= lmin {
+            return Ok(v);
+        }
+        if y.tag == V_VAR {
+            for p in ps {
+                if p.0 == y.a {
+                    return Ok(p.1);
+                }
+            }
+            return Ok(v);
+        }
+        if let Some(&r) = memo.get(&v) {
+            return Ok(r);
+        }
+        cnt!(self, subst_nodes);
+        let r = match y.tag {
+            V_APP => {
+                let f = self.substm_go(y.head, ps, lmin, memo)?;
+                let old = self.args_of(v);
+                let mut args: Vec<u32> = Vec::with_capacity(old.len());
+                for &e in old.iter() {
+                    args.push(self.substm_go(e, ps, lmin, memo)?);
+                }
+                self.mk_app(f, &args)
+            }
+            V_PROJ => {
+                let s = self.substm_go(y.b, ps, lmin, memo)?;
+                self.intern(V_PROJ, y.a, s, y.head)
+            }
+            V_LAM | V_PI | V_LAMTY | V_THUNK => {
+                let f = y.b as usize;
+                let n = self.fw[f + 5] as usize;
+                let (inst, m, far) = (self.fw[f], self.fr_mask(y.b), self.fw[f + 4]);
+                let mut buf: Vec<u32> = Vec::with_capacity(n);
+                for k in 0..n {
+                    let e = self.fw[f + FH + k];
+                    buf.push(self.substm_go(e, ps, lmin, memo)?);
+                }
+                let mut far2 = far;
+                if far != 0 && self.fc[far as usize + 4] > lmin {
+                    let mut cells: Vec<u32> = Vec::new();
+                    let mut cur = far;
+                    while cur != 0 && self.fc[cur as usize + 4] > lmin {
+                        cells.push(cur);
+                        cur = self.fc[cur as usize + 1];
+                    }
+                    far2 = cur;
+                    for &cell in cells.iter().rev() {
+                        let e = self.fc[cell as usize];
+                        let e2 = if e == 0 { 0 } else { self.substm_go(e, ps, lmin, memo)? };
+                        far2 = self.far_cons(e2, far2);
+                    }
+                }
                 let f2 = self.fr_intern(inst, m, far2, &buf);
                 self.intern(y.tag, y.a, f2, 0)
             }

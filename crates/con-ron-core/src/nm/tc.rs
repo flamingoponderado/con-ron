@@ -103,6 +103,69 @@ impl Nm {
                 return Ok(t);
             }
             self.pv[PV_LT_APP] += 1;
+            if self.sw_bsub && !self.cheap && self.sw_lsub != 0 {
+                // NM_LSUB (round 9; NOT in the proved machine, proposed to the proof side): a
+                // lambda type that is `substVs(root, ps)` of a lambda type `root` typed at its
+                // canonical variables keeps that origin; its body is not typed again with the
+                // substituted frame: the body of ROOT at root's canonical variable (a `tyf`
+                // hit) and ONE simultaneous substitution of all pending arguments and this one
+                let (w0, off, len) = {
+                    let r = self.lso.get(w as u64 + 1);
+                    if r != 0 {
+                        self.lsr[r as usize - 1]
+                    } else {
+                        (w, 0, 0)
+                    }
+                };
+                let v0 = self.vals[w0 as usize];
+                let body0 = self.nd[v0.a as usize].b;
+                let d0 = self.pi_dom(w0)?;
+                let xc0 = self.fresh(v0.vd, d0);
+                let f2 = self.open(body0, v0.b, xc0)?;
+                let saved = self.cheap;
+                self.cheap = false;
+                let t = self.infer(body0, f2, true);
+                self.cheap = saved;
+                let t = t?;
+                let l = v0.vd;
+                let mut ps: Vec<(u32, u32)> = Vec::with_capacity(len as usize + 1);
+                for k in 0..len as usize {
+                    let p = self.lsp[off as usize + k];
+                    if p.0 < l {
+                        ps.push(p);
+                    }
+                }
+                ps.push((l, x));
+                let s = self.substm(t, &ps)?;
+                if self.tag(t) == V_LAMTY && s != t && self.lso.get(s as u64 + 1) == 0 {
+                    // the origin of the instance: `t`'s own origin composed with `ps`, or `t`
+                    let rt = self.lso.get(t as u64 + 1);
+                    if rt == 0 {
+                        let o = self.lsp.len() as u32;
+                        self.lsp.extend_from_slice(&ps);
+                        self.lsr.push((t, o, ps.len() as u32));
+                        self.lso.put(s as u64 + 1, self.lsr.len() as u32);
+                    } else if self.sw_lsub >= 2 {
+                        let (tr, to, tl) = self.lsr[rt as usize - 1];
+                        let mut qs: Vec<(u32, u32)> = Vec::with_capacity(tl as usize + ps.len());
+                        for k in 0..tl as usize {
+                            let p = self.lsp[to as usize + k];
+                            let a2 = self.substm(p.1, &ps)?;
+                            qs.push((p.0, a2));
+                        }
+                        for p in ps.iter() {
+                            if !qs.iter().any(|q| q.0 == p.0) {
+                                qs.push(*p);
+                            }
+                        }
+                        let o = self.lsp.len() as u32;
+                        self.lsp.extend_from_slice(&qs);
+                        self.lsr.push((tr, o, qs.len() as u32));
+                        self.lso.put(s as u64 + 1, self.lsr.len() as u32);
+                    }
+                }
+                return Ok(s);
+            }
             if self.sw_bsub && !self.cheap {
                 // (only the FULL walk: inside a cheap inference the instance is typed at the cheap grade, which is the cheap grade's beta-first rule)
                 // the body's FULL type at the canonical variable (a memo hit: the lambda was
@@ -110,9 +173,50 @@ impl Nm {
                 let f2 = self.open(body, v.b, xc)?;
                 let saved = self.cheap;
                 self.cheap = false;
+                let i0 = if self.dbg_bsub != 0 { super::hook::instr_now() } else { 0 };
                 let t = self.infer(body, f2, true);
                 self.cheap = saved;
-                return self.subst(t?, xc, x);
+                let t = t?;
+                let i1 = if self.dbg_bsub != 0 { super::hook::instr_now() } else { 0 };
+                let s = self.subst(t, xc, x)?;
+                if self.dbg_bsub != 0 {
+                    let i2 = super::hook::instr_now();
+                    self.pv[43] += i1 - i0;
+                    if v.flags & 64 != 0 {
+                        self.pv[48] += i1 - i0;
+                        self.pv[49] += 1;
+                    }
+                    if i1 - i0 > 3000 {
+                        self.pv[50] += 1;
+                        if v.flags & 64 != 0 {
+                            self.pv[51] += 1;
+                        }
+                    }
+                    self.pv[44] += i2 - i1;
+                    self.pv[46] += 1;
+                    if s != t {
+                        self.pv[47] += 1;
+                    }
+                }
+                if self.dbg_bsub != 0 {
+                    self.cheap = true;
+                    let f3 = self.open(body, v.b, x)?;
+                    let c = self.infer(body, f3, false);
+                    self.cheap = saved;
+                    if let Ok(c) = c {
+                        if c == s {
+                            self.pv[40] += 1;
+                        } else {
+                            self.pv[41] += 1;
+                            if self.pv[41] <= self.dbg_bsub as u64 {
+                                eprintln!("BSUBDIFF x={}\n  T={}\n  s={}\n  c={}", self.show(x, 3), self.show(t, 6), self.show(s, 6), self.show(c, 6));
+                            }
+                        }
+                    } else {
+                        self.pv[42] += 1;
+                    }
+                }
+                return Ok(s);
             }
             let f2 = self.open(body, v.b, x)?;
             return self.infer_at(body, f2, IO_BETA);
@@ -862,6 +966,13 @@ impl Nm {
                 self.infer(x.a, x.b, true)?;
                 self.intern(V_LAMTY, x.a, x.b, 0)
             }
+            V_APP if self.sw_orgty && self.org.get(v as usize).copied().unwrap_or(0) != 0 && self.ev.get(self.org[v as usize]) == v => {
+                // NM_ORGTY (round 9, a memo link): `v` is `eval(n, f)`; its full type is what the
+                // node-level walk of `n` under `f` computes (table `tyt`), the same function
+                let o = self.org[v as usize];
+                self.pv[53] += 1;
+                self.infer(o as u32, (o >> 32) as u32, true)?
+            }
             V_APP => {
                 let mut t = self.infer_val_full(x.head)?;
                 let args = self.args_of(v);
@@ -1278,9 +1389,113 @@ impl Nm {
         let l = self.vals[w as usize].a;
         Ok(self.lv_eq(l, 0))
     }
+    /// `readProof` exactly as proved (PROOF-ARCH 18.2, `NM/Reader.lean`): 1 = a proof, 2 = not a
+    /// proof, 0 = unknown.  Only the HEAD VALUE of a spine is read; no descent through a lambda
+    /// or a `let`, no Pi-typed variable, a bound head (a spine or a thunk at the head) at most
+    /// `k` times.
+    pub fn read_proof(&mut self, v: u32, k: u32) -> R<u8> {
+        if k == 0 {
+            return Ok(0);
+        }
+        let x = self.vals[v as usize];
+        let h = match x.tag {
+            V_APP => x.head,
+            V_THUNK => {
+                let mut hn = x.a;
+                if self.nd[hn as usize].tag != N_APP {
+                    return Ok(0);
+                }
+                while self.nd[hn as usize].tag == N_APP {
+                    hn = self.nd[hn as usize].a;
+                }
+                match self.nd[hn as usize].tag {
+                    N_LAM | N_LET => return Ok(0),
+                    _ => self.eval(hn, x.b)?,
+                }
+            }
+            _ => v,
+        };
+        let y = self.vals[h as usize];
+        Ok(match y.tag {
+            V_CONST => self.const_class(y.a, y.b)?,
+            V_VAR => {
+                let t = self.vals[y.b as usize];
+                match t.tag {
+                    V_SORT => 2,
+                    V_VAR => {
+                        let tt = self.vals[t.b as usize];
+                        if tt.tag == V_SORT {
+                            self.zclass(tt.a)
+                        } else {
+                            0
+                        }
+                    }
+                    V_CONST => self.head_type_class(t.a, t.b, 0)?,
+                    V_APP => {
+                        let th = self.vals[t.head as usize];
+                        if th.tag == V_CONST {
+                            self.head_type_class(th.a, th.b, t.nargs as u32)?
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                }
+            }
+            V_PROJ => self.proj_class(y.a, y.head)?,
+            V_SORT | V_PI | V_NAT | V_BIG | V_STR | V_BYTES => 2,
+            V_APP | V_THUNK if h != v => self.read_proof(h, k - 1)?,
+            _ => 0,
+        })
+    }
     pub fn is_proof(&mut self, v: u32) -> R<bool> {
         super::dep!(self, 6);
         if self.sw_proved && self.sw_pfull {
+            if self.sw_pclass == 3 {
+                // the proved reader, before the memo, the filter and the full rows; its answer
+                // for `v` at the bound 8 is kept in the value's class bits
+                let c = self.vals[v as usize].flags & VF_CLASS;
+                let r = if c != 0 {
+                    c
+                } else {
+                    let r = self.read_proof(v, 8)?;
+                    self.vals[v as usize].flags |= r;
+                    r
+                };
+                match r {
+                    1 => return Ok(true),
+                    2 => return Ok(false),
+                    _ => return self.is_proof_full(v),
+                }
+            }
+            if self.sw_pclass == 4 {
+                // NM_PCLASS=4 (round 9): the proved reader, then round 6's readers as a FILTER
+                // that may only answer "not a proof" (no claim), then the memo, the cheap filter
+                // and the full rows
+                // (bit 128: the proved reader said "proof"; class bits 2: "not a proof" by
+                // either; class bits 1 may be round 6's unproved "proof" and is not an answer)
+                let fl = self.vals[v as usize].flags;
+                if fl & 128 != 0 {
+                    return Ok(true);
+                }
+                if fl & VF_CLASS == 2 {
+                    return Ok(false);
+                }
+                let r = self.read_proof(v, 8)?;
+                if r == 1 {
+                    self.vals[v as usize].flags |= 128;
+                    return Ok(true);
+                }
+                if r == 2 {
+                    let f = &mut self.vals[v as usize].flags;
+                    *f = (*f & !VF_CLASS) | 2;
+                    return Ok(false);
+                }
+                if self.fast_class(v)? == 2 {
+                    return Ok(false);
+                }
+                return self.is_proof_full(v);
+            }
             if self.sw_pclass != 0 {
                 match self.fast_class(v)? {
                     1 if self.sw_pclass == 2 => return Ok(true),
@@ -1445,6 +1660,14 @@ impl Nm {
             }
             fa = (oa >> 32) as usize;
             fb = (ob >> 32) as usize;
+            if self.sw_samep {
+                // sameOrg as proved (18.5): the origin is a hint; the rule re-evaluates (here a
+                // read of the `ev` memo, which is where the origin was written) and the recorded
+                // frame must be in scope where the value is (`OrgOk` by the vd test)
+                if self.ev.get(oa) != a || self.ev.get(ob) != b || self.fw[fa + 1] > x.vd || self.fw[fb + 1] > y.vd {
+                    return Ok(false);
+                }
+            }
         } else {
             return Ok(false);
         }
@@ -1470,6 +1693,13 @@ impl Nm {
         if pend.is_empty() {
             return Ok(true);
         }
+        if self.sw_samep && self.sw_samek != 0 && pend.len() > self.sw_samek as usize {
+            // NM_SAMEK (round 9, a gate without a claim): the congruence is not tried when
+            // more than k entries differ
+            return Ok(false);
+        }
+        self.pv[54] += 1;
+        self.pv[55] += pend.len() as u64;
         cnt!(self, same_try);
         for (p, q) in pend {
             if self.sw_samep {
@@ -2169,6 +2399,28 @@ impl Nm {
     pub fn unit_rule(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
         if ty != 0 {
             return self.unit_like(ty, 64);
+        }
+        if self.sw_xr & super::cp::XR_UPRE != 0 {
+            // 18.4: the cheap pre-test (no claim): `a` neutral by tag, its cheap type not unit-like -> false
+            let x = self.vals[a as usize];
+            let neut = match x.tag {
+                V_LAM | V_THUNK | V_LAMTY => false,
+                V_APP => {
+                    let ht = self.tag(x.head);
+                    ht != V_LAM && ht != V_THUNK
+                }
+                _ => true,
+            };
+            if neut {
+                let saved = self.cheap;
+                self.cheap = true;
+                let t = self.infer_val_io(a);
+                self.cheap = saved;
+                let t = t?;
+                if self.tag(t) == V_LAMTY || !self.unit_like(t, 64)? {
+                    return Ok(false);
+                }
+            }
         }
         let ta = self.infer_val_full(a)?;
         if self.tag(ta) == V_LAMTY || !self.unit_like(ta, 64)? {

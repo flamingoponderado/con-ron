@@ -19,7 +19,13 @@ pub const XR_EAGER: u32 = 4096; // round 8: `eagerReduce` (was part of bit 8)
 pub const XR_SPF: u32 = 8192; // round 8: the memo of failed same-head attempts
 pub const XR_PGATE: u32 = 16384; // round 8: the probe of an open side only against a literal (round 6); 0 = as proved, every open side
 pub const XR_OLDETA: u32 = 32768; // round 8: round 6's recursor eta / partial structure eta / unit eta; 0 = as proved (extMore, unitRule)
+pub const XR_UPRE: u32 = 65536; // round 9: the cheap pre-test of the untyped unit rule (PROOF-ARCH 18.4)
 pub const XR_TYNP: u32 = 256; // no `is_proof` at a query both of whose sides are types by their tag
+
+#[inline]
+fn ta_app(ta: u8, tb: u8) -> bool {
+    ta == V_APP && tb == V_APP
+}
 
 impl Nm {
     #[inline]
@@ -29,6 +35,100 @@ impl Nm {
         } else {
             ((b as u64) << 32) | a as u64
         }
+    }
+    /// The pair caches (`neg` = the negative one).  An untyped "yes" holds at every type, a
+    /// typed one only at that type; a "no" at a type is also a "no" without one.
+    /// `NM_PAIR2=1` (round 9): every verdict is kept (a pair with verdicts at several types
+    /// gets a pair number: entry = number | 2^31, the first verdict in `pd`, the others in `px`
+    /// keyed (number, type)); 0 = round 7: one verdict a pair, a typed one overwritten by a
+    /// verdict at another type (exponential on `discarded-argument` with the origin congruence).
+    #[inline]
+    fn pair_hit(&mut self, neg: bool, key: u64, ty: u32) -> bool {
+        let p = if neg { self.neg.get(key) } else { self.pos.get(key) };
+        if p == 0 {
+            return false;
+        }
+        let t1 = ty.wrapping_add(1);
+        if p >> 31 == 0 {
+            return if neg { ty == 0 || p == t1 } else { p == 1 || p == t1 };
+        }
+        // several typed verdicts: `pd[q]` holds the first, `px` the others
+        let q = p & 0x7fff_ffff;
+        let c = self.pd[q as usize];
+        if neg {
+            ty == 0 || c == t1 || self.px.get(((q as u64) << 32) | t1 as u64) != 0
+        } else {
+            c == 1 || c == t1 || (ty != 0 && self.px.get(((q as u64) << 32) | t1 as u64) != 0)
+        }
+    }
+    fn pair_store(&mut self, neg: bool, key: u64, ty: u32) {
+        let t1 = ty.wrapping_add(1);
+        let p = if neg { self.neg.get(key) } else { self.pos.get(key) };
+        if !self.sw_pair2 {
+            if neg {
+                if ty != 0 || p == 0 {
+                    self.neg.put(key, t1);
+                }
+            } else if p != 1 {
+                self.pos.put(key, t1);
+            }
+            return;
+        }
+        if p == 0 {
+            if neg {
+                self.neg.put(key, t1);
+            } else {
+                self.pos.put(key, t1);
+            }
+            return;
+        }
+        let (q, c) = if p >> 31 == 0 { (0, p) } else { (p & 0x7fff_ffff, self.pd[(p & 0x7fff_ffff) as usize]) };
+        if c == t1 {
+            return;
+        }
+        if neg {
+            if ty == 0 {
+                return; // any "no" answers an untyped query
+            }
+            if c == 1 {
+                // an untyped "no" is implied by the typed one that replaces it
+                if q == 0 {
+                    self.neg.put(key, t1);
+                } else {
+                    self.pd[q as usize] = t1;
+                }
+                return;
+            }
+        } else {
+            if c == 1 {
+                return;
+            }
+            if ty == 0 {
+                // an untyped "yes" holds at every type
+                if q == 0 {
+                    self.pos.put(key, 1);
+                } else {
+                    self.pd[q as usize] = 1;
+                }
+                return;
+            }
+        }
+        let q = if q == 0 {
+            if self.pd.is_empty() {
+                self.pd.push(0);
+            }
+            let q = self.pd.len() as u32;
+            self.pd.push(c);
+            if neg {
+                self.neg.put(key, q | 0x8000_0000);
+            } else {
+                self.pos.put(key, q | 0x8000_0000);
+            }
+            q
+        } else {
+            q
+        };
+        self.px.put(((q as u64) << 32) | t1 as u64, 1);
     }
     /// `convT`: `ty` is the type both sides are known to lie in, or 0.
     pub fn cv(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
@@ -45,18 +145,13 @@ impl Nm {
         // pair caches: an untyped verdict (stored 1) holds at every type, a typed one (stored
         // type id + 1) only at that type; one entry per pair
         let key = Self::pkey(a, b);
-        let p = self.pos.get(key);
-        if p == 1 || (p != 0 && p == ty.wrapping_add(1)) {
+        if self.pair_hit(false, key, ty) {
             cnt!(self, conv_pos);
             return Ok(true);
         }
-        if self.sw_neg && !self.eager {
-            let n = self.neg.get(key);
-            // a "no" at a type is also a "no" without one (the typed rules include the untyped ones)
-            if n != 0 && (ty == 0 || n == ty.wrapping_add(1)) {
-                cnt!(self, conv_neg);
-                return Ok(false);
-            }
+        if self.sw_neg && !self.eager && self.pair_hit(true, key, ty) {
+            cnt!(self, conv_neg);
+            return Ok(false);
         }
         if self.sw_trace > 0 {
             eprintln!("NMT{:w$}cv ty={} {}  =?=  {}", "", ty, self.show(a, self.sw_trace), self.show(b, self.sw_trace), w = self.tdepth);
@@ -77,16 +172,14 @@ impl Nm {
         }
         if r {
             cnt!(self, conv_true);
-            if p != 1 {
-                self.pos.put(key, ty.wrapping_add(1));
-            }
+            self.pair_store(false, key, ty);
             if self.sw_uf == 1 && ty == 0 && self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0 {
                 self.union(a, b);
             }
         } else {
             cnt!(self, conv_false);
-            if !self.eager && (ty != 0 || self.neg.get(key) == 0) {
-                self.neg.put(key, ty.wrapping_add(1));
+            if !self.eager {
+                self.pair_store(true, key, ty);
             }
         }
         Ok(r)
@@ -96,7 +189,7 @@ impl Nm {
         if ta == V_LAMTY || tb == V_LAMTY {
             return self.conv_lamty(a, b);
         }
-        if self.sw_xr & XR_SAME != 0 && self.same_closure(a, b)? {
+        if self.sw_xr & XR_SAME != 0 && self.same_closure_b(a, b)? {
             self.cc_hit = self.sw_samep;
             cnt!(self, conv_quick);
             return Ok(true);
@@ -113,6 +206,45 @@ impl Nm {
             return Ok(true);
         }
         self.cv_lazy(a1, b1, ty)
+    }
+    /// Closure congruence; the origin form (two evaluated applications, PROOF-ARCH 18.5) runs
+    /// under the step budget `NM_ORGB` when no budget is running (out of budget = the rule
+    /// does not apply; 0 = no budget, the rule as stated in 18.5).
+    fn same_closure_b(&mut self, a: u32, b: u32) -> R<bool> {
+        if self.sw_samep && self.sw_orgb != 0 && self.fuel == u64::MAX {
+            // cheap refusals first (no budget is set up for them)
+            let (x, y) = (self.vals[a as usize], self.vals[b as usize]);
+            if x.tag != y.tag {
+                return Ok(false);
+            }
+            match x.tag {
+                V_THUNK | V_LAM | V_PI => {
+                    if x.a != y.a {
+                        return Ok(false);
+                    }
+                }
+                V_APP => {
+                    let oa = self.org.get(a as usize).copied().unwrap_or(0);
+                    let ob = self.org.get(b as usize).copied().unwrap_or(0);
+                    if oa == 0 || ob == 0 || oa as u32 != ob as u32 {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+            self.fuel = self.sw_orgb;
+            let r = self.same_closure(a, b);
+            self.fuel = u64::MAX;
+            return match r {
+                Err(_) if self.probe_out => {
+                    self.probe_out = false;
+                    self.pv[52] += 1;
+                    Ok(false)
+                }
+                r => r,
+            };
+        }
+        self.same_closure(a, b)
     }
     /// `convPi`: domains, then codomains at one fresh variable; untyped.
     fn cv_pi(&mut self, a: u32, b: u32) -> R<bool> {

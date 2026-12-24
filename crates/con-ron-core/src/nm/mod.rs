@@ -19,6 +19,31 @@ use crate::ron::nat::{self, Nat};
 /// Event counters are compiled in only when the build sets `NM_BUILD_STATS` (the measured
 /// binary carries none).
 pub const STATS: bool = option_env!("NM_BUILD_STATS").is_some();
+/// Debug build (`NM_BUILD_CTX`): a stack of (what, value, value) contexts, printed when `NM_MAXVALS` trips.
+pub const CTX: bool = option_env!("NM_BUILD_CTX").is_some();
+pub static mut CTXS: Vec<(&'static str, u32, u32)> = Vec::new();
+macro_rules! ctx {
+    ($w:expr, $a:expr, $b:expr) => {
+        if $crate::nm::CTX {
+            #[allow(static_mut_refs)]
+            unsafe {
+                $crate::nm::CTXS.push(($w, $a, $b))
+            };
+        }
+    };
+}
+macro_rules! ctx_pop {
+    () => {
+        if $crate::nm::CTX {
+            #[allow(static_mut_refs)]
+            unsafe {
+                $crate::nm::CTXS.pop()
+            };
+        }
+    };
+}
+pub(crate) use ctx;
+pub(crate) use ctx_pop;
 #[macro_export]
 macro_rules! cnt {
     ($s:expr, $f:ident) => {
@@ -338,6 +363,20 @@ pub const V_CONST: u8 = 6; // a=cid, b=level list
 pub const V_VAR: u8 = 7; // a=level, b=type value
 pub const V_LAM: u8 = 8; // a=node, b=frame
 pub const V_PI: u8 = 9; // a=node, b=frame
+pub const PV_GUARD_EVAL: usize = 0; // projection guard evaluated (memo miss), structure may be a Prop
+pub const PV_GUARD_USE: usize = 1; // projections typed out of a structure that may be a Prop (hits included)
+pub const PV_GUARD_ALL: usize = 2; // projections typed
+pub const PV_LT_BOTH: usize = 3; // comparison of two lambda types (not expressible in the proved rules)
+pub const PV_LT_CONV: usize = 4; // lambda type against a type from inside conversion (no subject)
+pub const PV_CHK_LAM: usize = 5; // lambda-against-Pi checks
+pub const PV_CHK_DEEP: usize = 6; // ... whose variable is above the lambda's canonical level
+pub const PV_LT_APP: usize = 7; // a lambda type applied (body typed with the argument bound)
+pub const PV_LT_INFER: usize = 8; // the type of a lambda type was asked for
+pub const PV_PROOF_LT: usize = 9; // is_proof answered false because a type is a lambda type
+pub const PV_RESCUE_LT: usize = 10; // a rescue met a major whose type is a lambda type
+pub const PV_BLET: usize = 11; // beta-redexes typed like a let
+pub const PV_ISPROOF_FULL: usize = 12; // is_proof by full rows
+pub const PV_GUARD_EVAL0: usize = 13; // projection guard evaluated (memo miss), any structure
 pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
 pub const V_APP: u8 = 11; // N-ary neutral: a=offset of the arguments in `sp`, b=last argument ; head, nargs
 pub const V_PROJ: u8 = 12; // a=struct cid, b=subject ; head=field index
@@ -345,6 +384,8 @@ pub const V_THUNK: u8 = 13; // a=node (App/Let), b=frame : unevaluated
 
 pub const VF_CLASS: u8 = 3; // 0 unknown, 1 proof, 2 not a proof
 pub const VF_FULL: u8 = 4; // full-grade inference done
+pub const VF_PRF: u8 = 16; // is_proof by full rows computed
+pub const VF_PRFT: u8 = 32; // ... and it is a proof
 pub const VF_NEVER: u8 = 8; // class 2 in the strict sense: never a proof at any level assignment
 
 /// 24 bytes.
@@ -645,6 +686,20 @@ pub struct Nm {
     pub sw_tel: bool,
     pub sw_subst: u8,
     pub sw_ltx: u8,
+    /// NM_PROVED: inference and checking as proved in Lean (PROOF-ARCH section 13)
+    pub sw_proved: bool,
+    /// NM_IOGRADE: the cheap ("io") inference grade exists (false: every inference is full)
+    pub sw_io: u8,
+    /// inside a cheap-grade inference
+    pub cheap: bool,
+    /// NM_PCLASS: 0 = `is_proof` by full rows only, 1 = the stored-data readers may answer "not a proof", 2 = both answers
+    pub sw_pclass: u8,
+    /// NM_BLET: a syntactic beta-redex is typed like a `let` (the body is typed with the argument bound only)
+    pub sw_blet: bool,
+    /// NM_CHKMEMO: verdict memo of the lambda-against-Pi check
+    pub sw_chkmemo: bool,
+    /// always-on counters of rare events (see `PV_*`)
+    pub pv: [u64; 16],
     pub sw_lvf: bool,
     pub lvf_bits: u32,
     /// NM_CHECK: [LAMTY in frame, in far cell, as spine head, as spine argument, as variable type, as projection subject, in union-find, raw spines]
@@ -682,6 +737,8 @@ pub struct Nm {
     pub tyt: Tab64,
     pub neg: Tab64,
     pub guard_ok: Tab64,
+    /// region memo of `check_lam`: (lambda type, Pi) -> (level << 1) | verdict
+    pub chkm: Tab64,
     pub fbuf: Vec<u32>,
     pub eager: bool,
     pub c: Cnt,
@@ -782,11 +839,18 @@ impl Nm {
             sw_lc: envb("NM_LC", true),
             lc: vec![(0, 0); 1 << 16],
             sw_tel: envb("NM_TEL", true),
-            sw_ltx: std::env::var("NM_LTX").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1),
+            sw_ltx: std::env::var("NM_LTX").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 2 } else { 1 }),
             chk: [0; 8],
             sw_lvf: envb("NM_LVF", true),
             lvf_bits: std::env::var("NM_LVFBITS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20),
-            sw_subst: std::env::var("NM_SUBST").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(2),
+            sw_subst: std::env::var("NM_SUBST").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 2 }),
+            sw_proved: envb("NM_PROVED", false),
+            sw_io: std::env::var("NM_IOGRADE").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 7 }),
+            cheap: false,
+            sw_pclass: std::env::var("NM_PCLASS").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 2 }),
+            sw_blet: envb("NM_BLET", false),
+            sw_chkmemo: envb("NM_CHKMEMO", false),
+            pv: [0; 16],
             cval: Vec::new(),
             linst_memo: Tab64::new(12),
             lsinst_memo: Tab64::new(12),
@@ -813,6 +877,7 @@ impl Nm {
             tyt: Tab64::new(16),
             neg: Tab64::new(12),
             guard_ok: Tab64::new(8),
+            chkm: Tab64::new(8),
             fbuf: Vec::new(),
             eager: false,
             c: Cnt::default(),
@@ -860,6 +925,7 @@ impl Nm {
         self.far_tab.clear();
         self.spf.clear();
         self.guard_ok.clear();
+        self.chkm.clear();
         if self.sw_lvf {
             // round 6: the level-instantiation memos are region tables (their results are
             // interned levels and lists, so a lost entry is recomputed to the same id)
@@ -2338,6 +2404,16 @@ impl Nm {
         }
         let id = self.vals.len() as u32;
         if id as usize > self.dbg_max {
+            if CTX {
+                self.dbg_max = usize::MAX;
+                #[allow(static_mut_refs)]
+                let cs = unsafe { CTXS.clone() };
+                for (i, (w, a, b)) in cs.iter().enumerate() {
+                    let sa = if *a != 0 { self.show(*a, 4) } else { String::new() };
+                    let sb = if *b != 0 { self.show(*b, 4) } else { String::new() };
+                    eprintln!("CTX {} {} | {} | {}", i, w, sa.chars().take(600).collect::<String>(), sb.chars().take(600).collect::<String>());
+                }
+            }
             panic!("nm: value limit");
         }
         let (vd, head, nargs) = match tag {

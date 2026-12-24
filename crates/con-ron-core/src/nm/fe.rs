@@ -65,6 +65,11 @@ pub fn miss(word: u32) {
 pub fn enabled() -> bool {
     std::env::var("NM_FE").map(|v| v == "1").unwrap_or(false)
 }
+/// `NM_FE_NAMES=1`: print each record's name before it is checked.
+fn names_on() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var_os("NM_FE_NAMES").is_some())
+}
 /// `NM_FE_DECL=file` (with `NM_KINDSTAT=1`): one line per natively checked record.
 fn decl_out() -> Option<&'static std::sync::Mutex<std::io::BufWriter<std::fs::File>>> {
     static O: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
@@ -1115,6 +1120,13 @@ impl Fe {
             _ => "opaque",
         };
         let pos = self.pos();
+        if names_on() {
+            let me: String = self.render(w).iter().filter_map(|&x| char::from_u32(x)).collect();
+            eprintln!("NMFE begin {} {}", label, me);
+            if std::env::var("NM_WATCH").map(|x| x == me).unwrap_or(false) {
+                super::nm().sw_trace = std::env::var("NM_WTRACE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
+            }
+        }
         match self.plain(c, w, &lps, ty, vl, kind, hint) {
             Ok(()) => Ok(()),
             Err(e) => Err(Fail::Check(e, label, w, pos)),
@@ -1182,9 +1194,8 @@ impl Fe {
         self.st.i_fd += t3 - t2;
         // 10. the value has the declared type
         let fr = m.fr_root(0);
-        let vt = m.infer(vl, fr, true)?;
         let dt = m.eval(ty, fr)?;
-        if !m.conv_t(vt, dt, TYF)? {
+        if !m.check_top(vl, fr, dt)? {
             return Err(inv(match kind {
                 K_THM => &M_TYPE_MISMATCH_THM,
                 K_DEFN => &M_TYPE_MISMATCH_DEFN,

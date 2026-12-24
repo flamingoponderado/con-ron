@@ -778,6 +778,10 @@ impl Nm {
                 Some(t) => t,
                 None => return Ok(major),
             };
+            if self.sw_proved && self.tag(tm) == V_LAMTY {
+                self.pv[PV_RESCUE_LT] += 1;
+                return Ok(major);
+            }
             let tmaj = self.whnf(tm)?;
             let h = self.head_of(tmaj);
             let hv = self.vals[h as usize];
@@ -820,6 +824,10 @@ impl Nm {
             Some(t) => t,
             None => return Ok(major),
         };
+        if self.sw_proved && self.tag(tm) == V_LAMTY {
+            self.pv[PV_RESCUE_LT] += 1;
+            return Ok(major);
+        }
         let tmaj = self.whnf(tm)?;
         let h = self.head_of(tmaj);
         let hv = self.vals[h as usize];
@@ -1045,7 +1053,7 @@ impl Nm {
                         None => return Ok(None),
                     };
                     let d = self.pi_dom(ct)?;
-                    if !self.conv_ty(ta, d)? {
+                    if !self.check_ty(self.vd(a), ta, d)? {
                         return Ok(None);
                     }
                     ct = self.pi_cod(ct, a)?;

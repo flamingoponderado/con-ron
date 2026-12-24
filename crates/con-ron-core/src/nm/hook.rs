@@ -96,9 +96,8 @@ impl Nm {
         let ty = self.cv_node(&cv.ty)?;
         let val = self.cv_node(value)?;
         let fr = self.fr_root(0);
-        let vt = self.infer(val, fr, true)?;
         let dt = self.eval(ty, fr)?;
-        let ok = self.conv_t(vt, dt, TYF)?;
+        let ok = self.check_top(val, fr, dt)?;
         if self.poison {
             return Err(internal("nm: a packed field overflowed"));
         }
@@ -242,6 +241,10 @@ pub fn report() {
         "NM switches on={} lamty={} iota={} kty={} pi1={} pifast={} uf={} retain={} trim={} neg={} flush={}",
         m.on, m.sw_lamty, m.sw_iota, m.sw_kty, m.sw_pi1, m.sw_pifast, m.sw_uf, m.sw_retain, m.sw_trim, m.sw_neg, m.flush_limit
     );
+    eprintln!("NM proved={} iograde={} pclass={} blet={} subst={} ltx={}", m.sw_proved, m.sw_io, m.sw_pclass, m.sw_blet, m.sw_subst, m.sw_ltx);
+    for (i, nm) in ["guard_prop_eval", "guard_prop_use", "proj_typed", "lamty_both", "lamty_conv", "chk_lam", "chk_lam_deep", "lamty_applied", "lamty_infer", "proof_lamty", "rescue_lamty", "blet", "is_proof_full", "guard_eval"].iter().enumerate() {
+        eprintln!("NMPV {:<18} {}", nm, m.pv[i]);
+    }
     e("ns_in_nm", unsafe { NM_NS });
     e("decls", c.decls);
     e("flushes", c.flushes);

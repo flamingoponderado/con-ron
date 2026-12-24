@@ -12,6 +12,10 @@ pub const ST: u8 = 1;
 pub const UP: u8 = 2;
 pub const TY: u8 = 4;
 pub const TYF: u8 = 7;
+/// `NM_IOGRADE` bits: where the cheap ("io") grade of inference is used.
+pub const IO_BETA: u8 = 1; // the body of an applied lambda, typed with the argument bound
+pub const IO_VAL: u8 = 2; // the type of a value asked by conversion, the rescues, the guard rows, a bound variable
+pub const IO_BODY: u8 = 4; // a lambda body under a fresh variable, typed again (check against a Pi, lambda congruence, eta)
 
 #[inline]
 fn inv(m: &[u32]) -> CheckError {
@@ -81,10 +85,29 @@ impl Nm {
         // the type of a lambda: its body's type at the canonical variable, instantiated
         let d = self.pi_dom(w)?;
         let xc = self.fresh(v.vd, d);
+        if self.sw_proved {
+            // PROOF-ARCH 13: the type of the body with `x` bound; nothing is computed at the
+            // canonical variable unless `x` is it (memo `vm.w`: a memo of `infer` at that frame)
+            if x == xc || x == 0 {
+                // `vm.w` may have been filled at the cheap grade: it answers only where the cheap grade is asked
+                let io = self.cheap || self.sw_io & IO_BODY != 0;
+                let t = self.vm[w as usize].w;
+                if t != 0 && io {
+                    return Ok(t);
+                }
+                let f2 = self.open(body, v.b, xc)?;
+                let t = self.infer_at(body, f2, IO_BODY)?;
+                self.vm[w as usize].w = t;
+                return Ok(t);
+            }
+            self.pv[PV_LT_APP] += 1;
+            let f2 = self.open(body, v.b, x)?;
+            return self.infer_at(body, f2, IO_BETA);
+        }
         let mut t = self.vm[w as usize].w;
         if t == 0 {
             let f2 = self.open(body, v.b, xc)?;
-            t = self.infer(body, f2, false)?;
+            t = self.infer_at(body, f2, IO_BODY)?;
             self.vm[w as usize].w = t;
         }
         if x == xc || x == 0 {
@@ -99,7 +122,7 @@ impl Nm {
         // is inferred again (memo `tyt` on (frame, node)); nothing is reduced.
         cnt!(self, substs);
         let f2 = self.open(body, v.b, x)?;
-        self.infer(body, f2, false)
+        self.infer_at(body, f2, IO_BETA)
     }
     fn nat_type(&mut self) -> R<u32> {
         if !self.fe().nat_lit {
@@ -230,7 +253,13 @@ impl Nm {
                             self.ensure_sort(tt)?;
                             let vt = self.infer(nd.b, f, true)?;
                             let ty = self.eval(nd.a, f)?;
-                            if !self.conv_ty(vt, ty)? {
+                            let ok = if self.sw_proved && self.tag(vt) == V_LAMTY {
+                                let sv = self.eval(nd.b, f)?;
+                                self.check_lam(self.vd(sv), vt, ty)?
+                            } else {
+                                self.conv_ty(vt, ty)?
+                            };
+                            if !ok {
                                 return Err(inv(&M_LET_VALUE));
                             }
                         }
@@ -253,7 +282,7 @@ impl Nm {
 
     /// The application rule's argument check: `ta` (type of the argument node `a`) against the domain `d`.
     #[inline]
-    fn check_arg(&mut self, a: u32, ta: u32, d: u32) -> R<()> {
+    fn check_arg(&mut self, a: u32, f: u32, ta: u32, d: u32) -> R<()> {
         if ta != d {
             let saved = self.eager;
             if self.is_eager_node(a) {
@@ -261,7 +290,14 @@ impl Nm {
             }
             let i0 = if self.conv_depth == 0 { super::hook::instr_now() } else { 0 };
             self.conv_depth += 1;
-            let r = self.conv_ty(ta, d);
+            let r = if self.sw_proved && self.tag(ta) == V_LAMTY {
+                match self.eval(a, f) {
+                    Ok(sv) => self.check_lam(self.vd(sv), ta, d),
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.conv_ty(ta, d)
+            };
             self.conv_depth -= 1;
             if self.conv_depth == 0 {
                 let dt = super::hook::instr_now() - i0;
@@ -280,13 +316,105 @@ impl Nm {
         }
         Ok(())
     }
+    /// `checkM`: an inferred type value `ta` of a subject whose depth is `svd`, against the type `d`.
+    pub fn check_ty(&mut self, svd: u32, ta: u32, d: u32) -> R<bool> {
+        if self.sw_proved && self.tag(ta) == V_LAMTY {
+            self.check_lam(svd, ta, d)
+        } else {
+            self.conv_ty(ta, d)
+        }
+    }
+    /// `checkLam`: the type `w` of a lambda closure (the subject has depth `svd`) against the
+    /// type `a`: `a` reduces to a Pi, the domains convert, and the lambda's body under ONE fresh
+    /// variable at level max(svd, vd a, vd w) is typed and checked against the codomain at it.
+    pub fn check_lam(&mut self, svd: u32, w: u32, a: u32) -> R<bool> {
+        ctx!("check_lam", w, a);
+        let r = self.check_lam_x(svd, w, a);
+        ctx_pop!();
+        r
+    }
+    pub fn check_lam_x(&mut self, svd: u32, w: u32, a: u32) -> R<bool> {
+        self.pv[PV_CHK_LAM] += 1;
+        let wa = if self.tag(a) == V_PI {
+            a
+        } else if self.tag(a) == V_LAMTY {
+            // two lambda types: not a case of the proved rules (conversion's concern)
+            self.pv[PV_LT_BOTH] += 1;
+            return self.conv_pi(w, a);
+        } else {
+            self.whnf(a)?
+        };
+        if self.tag(wa) != V_PI {
+            return Ok(false);
+        }
+        let d = self.pi_dom(w)?;
+        let d2 = self.pi_dom(wa)?;
+        if d != d2 && !self.conv_ty(d, d2)? {
+            return Ok(false);
+        }
+        let wv = self.vals[w as usize];
+        let lvl = svd.max(self.vd(a)).max(wv.vd);
+        if lvl != wv.vd {
+            self.pv[PV_CHK_DEEP] += 1;
+        }
+        let key = ((w as u64) << 32) | wa as u64;
+        if self.sw_chkmemo {
+            let r = self.chkm.get(key);
+            if r != 0 && (r >> 1) >= lvl {
+                return Ok(r & 1 == 1);
+            }
+        }
+        let x = self.fresh(lvl, d);
+        let body = self.nd[wv.a as usize].b;
+        let f2 = self.open(body, wv.b, x)?;
+        cnt!(self, binders);
+        let tb = self.infer_at(body, f2, IO_BODY)?;
+        let cod = self.pi_cod(wa, x)?;
+        let r = if tb == cod {
+            true
+        } else if self.tag(tb) == V_LAMTY {
+            let bv = self.eval(body, f2)?;
+            self.check_lam(self.vd(bv), tb, cod)?
+        } else {
+            self.conv_ty(tb, cod)?
+        };
+        if self.sw_chkmemo {
+            self.chkm.put(key, (lvl << 1) | r as u32);
+        }
+        Ok(r)
+    }
+    /// The record driver's check: the value node `vl` under the root frame `fr` against the type value `dt`.
+    pub fn check_top(&mut self, vl: u32, fr: u32, dt: u32) -> R<bool> {
+        self.cheap = false;
+        let vt = self.infer(vl, fr, true)?;
+        if self.sw_proved && self.tag(vt) == V_LAMTY {
+            let sv = self.eval(vl, fr)?;
+            self.check_lam(self.vd(sv), vt, dt)
+        } else {
+            self.conv_t(vt, dt, TYF)
+        }
+    }
+    /// A lambda type met by conversion (a caller outside the proved inference rules).
+    fn conv_lamty(&mut self, a: u32, b: u32) -> R<bool> {
+        let (ta, tb) = (self.tag(a), self.tag(b));
+        if ta == V_LAMTY && tb == V_LAMTY {
+            self.pv[PV_LT_BOTH] += 1;
+            return self.conv_pi(a, b);
+        }
+        self.pv[PV_LT_CONV] += 1;
+        if ta == V_LAMTY {
+            self.check_lam(0, a, b)
+        } else {
+            self.check_lam(0, b, a)
+        }
+    }
     /// One application step at a type VALUE `ft` (weak-head normalised to a Pi-like value).
     fn infer_app_step(&mut self, ft: u32, a: u32, f: u32, full: bool) -> R<u32> {
         let w = self.ensure_pi(ft)?;
         if full {
             let ta = self.infer(a, f, true)?;
             let d = self.pi_dom(w)?;
-            self.check_arg(a, ta, d)?;
+            self.check_arg(a, f, ta, d)?;
         }
         let wv = self.vals[w as usize];
         let body = self.nd[wv.a as usize].b;
@@ -354,7 +482,7 @@ impl Nm {
             if full {
                 let ta = self.infer(a, f, true)?;
                 let d = self.eval_n(x.a, pf, &pbuf[..pk])?;
-                self.check_arg(a, ta, d)?;
+                self.check_arg(a, f, ta, d)?;
             }
             let va = if self.nmask.g(x.b as usize) & 1 == 0 { 0 } else { self.eval(a, f)? };
             pbuf[pk] = va;
@@ -407,9 +535,15 @@ impl Nm {
 
     fn check_proj_guard(&mut self, hval: u32, t: u32, us: u32, idx: u32) -> R<()> {
         let key = ((hval as u64) << 32) | (idx as u64 + 1);
-        if self.guard_ok.get(key) != 0 {
+        self.pv[PV_GUARD_ALL] += 1;
+        let g0 = self.guard_ok.get(key);
+        if g0 != 0 {
+            if g0 == 2 {
+                self.pv[PV_GUARD_USE] += 1;
+            }
             return Ok(());
         }
+        self.pv[PV_GUARD_EVAL0] += 1;
         if self.kind(t)? != K_IND {
             return Err(inv(&M_PROP));
         }
@@ -445,7 +579,10 @@ impl Nm {
                 None => return Err(inv(&M_PROJ_NO_SORT)),
             }
         };
+        let may_prop = gs.is_some();
         if let Some(gs) = gs {
+            self.pv[PV_GUARD_EVAL] += 1;
+            self.pv[PV_GUARD_USE] += 1;
             let (ctor, np) = {
                 let tb = self.cinfo[t as usize].tbl.as_ref().unwrap();
                 (tb.ctor, tb.np)
@@ -460,12 +597,15 @@ impl Nm {
             let inst = self.inst_mk(clps, us);
             let fr = self.fr_root(inst);
             let mut ct = self.eval(cty, fr)?;
+            // PROOF-ARCH 13 (7): under NM_PROVED the walk opens at the counter level
+            let mut lvl = 0u32;
             for _ in 0..np {
                 if self.tag(ct) != V_PI {
                     return Err(inv(&M_PROP));
                 }
                 let d = self.pi_dom(ct)?;
-                let x = self.fresh(self.vd(ct), d);
+                let x = self.fresh(if self.sw_proved { lvl } else { self.vd(ct) }, d);
+                lvl += 1;
                 ct = self.pi_cod(ct, x)?;
             }
             let mut rows: Vec<u32> = Vec::new();
@@ -484,7 +624,8 @@ impl Nm {
                 if self.nmask.g(body as usize) & 1 != 0 {
                     rows.push(d);
                 }
-                let x = self.fresh(self.vd(ct), d);
+                let x = self.fresh(if self.sw_proved { lvl } else { self.vd(ct) }, d);
+                lvl += 1;
                 ct = self.pi_cod(ct, x)?;
                 k -= 1;
             }
@@ -500,7 +641,7 @@ impl Nm {
                 }
             }
         }
-        self.guard_ok.put(key, 1);
+        self.guard_ok.put(key, if may_prop { 2 } else { 1 });
         Ok(())
     }
 
@@ -536,7 +677,35 @@ impl Nm {
         }
         Ok(())
     }
+    #[inline]
     pub fn infer_val(&mut self, v: u32) -> R<u32> {
+        if self.cheap {
+            self.infer_val_io(v)
+        } else if self.sw_io & IO_VAL != 0 {
+            self.cheap = true;
+            let r = self.infer_val_io(v);
+            self.cheap = false;
+            r
+        } else {
+            self.infer_val_full(v)
+        }
+    }
+    /// `infer` at a site where round 6 used the cheap grade: cheap if `NM_IOGRADE` has the
+    /// site's bit or the caller is itself inside a cheap inference; full otherwise.
+    #[inline]
+    pub fn infer_at(&mut self, n: u32, env: u32, site: u8) -> R<u32> {
+        if self.cheap {
+            self.infer(n, env, false)
+        } else if self.sw_io & site != 0 {
+            self.cheap = true;
+            let r = self.infer(n, env, false);
+            self.cheap = false;
+            r
+        } else {
+            self.infer(n, env, true)
+        }
+    }
+    pub fn infer_val_io(&mut self, v: u32) -> R<u32> {
         let m = self.vm[v as usize].ty;
         if m != 0 {
             cnt!(self, tyv_hit);
@@ -586,9 +755,22 @@ impl Nm {
 
     /// Full-grade typing of a value (the iota certificates).
     pub fn infer_val_full(&mut self, v: u32) -> R<u32> {
+        ctx!("infer_val_full", v, 0);
+        let saved = self.cheap;
+        self.cheap = false;
+        let r = self.infer_val_full_x(v);
+        self.cheap = saved;
+        ctx_pop!();
+        r
+    }
+    pub fn infer_val_full_x(&mut self, v: u32) -> R<u32> {
         let x = self.vals[v as usize];
         if x.flags & VF_FULL != 0 {
-            return self.infer_val(v);
+            let m = self.vm[v as usize].ty;
+            if m != 0 {
+                return Ok(m);
+            }
+            return self.infer_val_io(v);
         }
         let t = match x.tag {
             V_THUNK | V_PI => self.infer(x.a, x.b, true)?,
@@ -603,7 +785,7 @@ impl Nm {
                     let w = self.ensure_pi(t)?;
                     let ta = self.infer_val_full(a)?;
                     let d = self.pi_dom(w)?;
-                    if !self.conv_ty(ta, d)? {
+                    if ta != d && !self.check_ty(self.vd(a), ta, d)? {
                         return Err(inv(&M_APP_MISMATCH));
                     }
                     t = self.pi_cod(w, a)?;
@@ -611,17 +793,25 @@ impl Nm {
                 t
             }
             V_PROJ => {
-                self.infer_val_full(x.b)?;
-                self.infer_val(v)?
+                let tp = self.infer_val_full(x.b)?;
+                if self.sw_proved {
+                    self.infer_proj(x.a, x.head, tp, x.b)?
+                } else {
+                    self.infer_val_io(v)?
+                }
             }
             V_LAMTY => {
                 // the type of a lambda closure: the lambda itself is checked at the full grade
+                self.pv[PV_LT_INFER] += 1;
                 self.infer(x.a, x.b, true)?;
-                self.infer_val(v)?
+                self.infer_val_io(v)?
             }
-            _ => self.infer_val(v)?,
+            _ => self.infer_val_io(v)?,
         };
         self.vals[v as usize].flags |= VF_FULL;
+        if self.sw_proved && self.vm[v as usize].ty == 0 {
+            self.vm[v as usize].ty = t;
+        }
         Ok(t)
     }
 
@@ -920,7 +1110,59 @@ impl Nm {
         let l = self.vals[w as usize].a;
         Ok(self.lv_eq(l, 0))
     }
+    /// `isProofM`: by full rows of the subject and of its type; `false` at a lambda type.
+    pub fn is_proof_full(&mut self, v: u32) -> R<bool> {
+        let fl = self.vals[v as usize].flags;
+        if fl & VF_PRF != 0 {
+            return Ok(fl & VF_PRFT != 0);
+        }
+        self.pv[PV_ISPROOF_FULL] += 1;
+        let i0 = if self.pi_depth == 0 { super::hook::instr_now() } else { 0 };
+        self.pi_depth += 1;
+        let r = self.is_proof_full0(v);
+        self.pi_depth -= 1;
+        if self.pi_depth == 0 {
+            self.c.i_isproof += super::hook::instr_now() - i0;
+        }
+        let r = r?;
+        self.vals[v as usize].flags |= if r { VF_PRF | VF_PRFT } else { VF_PRF };
+        Ok(r)
+    }
+    fn is_proof_full0(&mut self, v: u32) -> R<bool> {
+        ctx!("is_proof_full0", v, 0);
+        let r = self.is_proof_full0_x(v);
+        ctx_pop!();
+        r
+    }
+    fn is_proof_full0_x(&mut self, v: u32) -> R<bool> {
+        let t = self.infer_val_full(v)?;
+        if self.tag(t) == V_LAMTY {
+            self.pv[PV_PROOF_LT] += 1;
+            return Ok(false);
+        }
+        let tt = self.infer_val_full(t)?;
+        if self.tag(tt) == V_LAMTY {
+            self.pv[PV_PROOF_LT] += 1;
+            return Ok(false);
+        }
+        let w = self.whnf(tt)?;
+        if self.tag(w) != V_SORT {
+            return Ok(false);
+        }
+        let l = self.vals[w as usize].a;
+        Ok(self.lv_eq(l, 0))
+    }
     pub fn is_proof(&mut self, v: u32) -> R<bool> {
+        if self.sw_proved {
+            if self.sw_pclass != 0 {
+                match self.fast_class(v)? {
+                    1 if self.sw_pclass == 2 => return Ok(true),
+                    2 => return Ok(false),
+                    _ => {}
+                }
+            }
+            return self.is_proof_full(v);
+        }
         match self.fast_class(v)? {
             1 => return Ok(true),
             2 => return Ok(false),
@@ -1138,6 +1380,15 @@ impl Nm {
     }
 
     fn conv_main(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        ctx!("conv_main", a, b);
+        let r = self.conv_main_x(a, b, fl);
+        ctx_pop!();
+        r
+    }
+    fn conv_main_x(&mut self, a: u32, b: u32, fl: u8) -> R<bool> {
+        if self.sw_proved && (self.tag(a) == V_LAMTY || self.tag(b) == V_LAMTY) {
+            return self.conv_lamty(a, b);
+        }
         if self.same_closure(a, b)? {
             cnt!(self, conv_quick);
             return Ok(true);
@@ -1539,8 +1790,8 @@ impl Nm {
         let mut bf = fl & (ST | UP);
         if self.sw_lamty != 0 && (fl & ST == 0 || self.sw_lamty == 2) {
             cnt!(self, lam_infer);
-            let ta = self.infer(na.b, fa, false)?;
-            let tb = self.infer(nb.b, fb, false)?;
+            let ta = self.infer_at(na.b, fa, IO_BODY)?;
+            let tb = self.infer_at(nb.b, fb, IO_BODY)?;
             if !self.conv_ty(ta, tb)? {
                 return Ok(false);
             }
@@ -1578,7 +1829,7 @@ impl Nm {
                 if !self.conv_ty(d, dw)? {
                     return Ok(false);
                 }
-                let tb = self.infer(nl.b, f2, false)?;
+                let tb = self.infer_at(nl.b, f2, IO_BODY)?;
                 let tc = self.pi_cod(w, x)?;
                 if !self.conv_ty(tb, tc)? {
                     return Ok(false);

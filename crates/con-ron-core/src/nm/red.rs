@@ -344,13 +344,15 @@ impl Nm {
         let c = if b { self.p.bool_true } else { self.p.bool_false };
         self.mk_const(c, 0)
     }
-    fn nat_sized(&mut self, n: Nat) -> R<u32> {
+    fn nat_sized(&mut self, n: Nat) -> R<Result<u32, Nat>> {
         if nat::size_bytes_gt(&n, max_nat_size(self.st())) {
             return Err(CheckError::Invalid(code_points(&M_NAT_NUMERAL_TOO_BIG)));
         }
-        Ok(self.mk_nat(n))
+        Ok(Err(n))
     }
-    fn nat_op(&mut self, op: usize, a: &Nat, b: &Nat) -> R<u32> {
+    /// The result of a binary operation: `Ok(id)` for a boolean constant, `Err(n)` for a number
+    /// the caller interns.  Does not touch the literal table.
+    fn nat_op_raw(&mut self, op: usize, a: &Nat, b: &Nat) -> R<Result<u32, Nat>> {
         // order of p.ops: add sub mul pow beq ble div mod gcd land lor xor shl shr
         let mx = max_nat_size(self.st());
         Ok(match op {
@@ -364,16 +366,16 @@ impl Nm {
                 if !nat::ble(a, &nat::one()) && !nat::is_zero(b) && nat::size_bytes_gt(a, &nat::div(mx, b)) {
                     return Err(CheckError::Invalid(code_points(&M_NAT_POW_TOO_BIG)));
                 }
-                self.mk_nat(nat::pow_nat(a, b))
+                Err(nat::pow_nat(a, b))
             }
-            4 => self.bool_const(nat::beq(a, b)),
-            5 => self.bool_const(nat::ble(a, b)),
-            6 => self.mk_nat(nat::div(a, b)),
-            7 => self.mk_nat(nat::modulo(a, b)),
-            8 => self.mk_nat(nat::gcd(a, b)),
-            9 => self.mk_nat(nat::land(a, b)),
-            10 => self.mk_nat(nat::lor(a, b)),
-            11 => self.mk_nat(nat::xor(a, b)),
+            4 => Ok(self.bool_const(nat::beq(a, b))),
+            5 => Ok(self.bool_const(nat::ble(a, b))),
+            6 => Err(nat::div(a, b)),
+            7 => Err(nat::modulo(a, b)),
+            8 => Err(nat::gcd(a, b)),
+            9 => Err(nat::land(a, b)),
+            10 => Err(nat::lor(a, b)),
+            11 => Err(nat::xor(a, b)),
             12 => {
                 if !nat::is_zero(a) {
                     if nat::blt(&nat::from_u64(4294967295), b) {
@@ -384,9 +386,9 @@ impl Nm {
                         return Err(CheckError::Invalid(code_points(&M_NAT_NUMERAL_TOO_BIG)));
                     }
                 }
-                self.mk_nat(nat::shift_left_nat(a, b))
+                Err(nat::shift_left_nat(a, b))
             }
-            _ => self.mk_nat(nat::shift_right_nat(a, b)),
+            _ => Err(nat::shift_right_nat(a, b)),
         })
     }
     #[inline]
@@ -530,15 +532,29 @@ impl Nm {
             }
         }
         let i0 = super::hook::instr_now();
-        let n1 = self.raw_nat(wa).unwrap();
-        let n2 = self.raw_nat(wb).unwrap();
-        let r = self.nat_op(op, &n1, &n2);
+        // big operands are borrowed, not copied: the literal table is detached for the duration
+        // of the operation and new literals are appended to it afterwards
+        let (ta, tb) = (self.vals[wa as usize], self.vals[wb as usize]);
+        let s1 = if ta.tag == V_BIG { None } else { self.raw_nat(wa) };
+        let s2 = if tb.tag == V_BIG { None } else { self.raw_nat(wb) };
+        let held = std::mem::take(&mut self.nats);
+        let n1: &Nat = match &s1 { Some(x) => x, None => &held[ta.a as usize] };
+        let n2: &Nat = match &s2 { Some(x) => x, None => &held[tb.a as usize] };
+        let (l1, l2) = (n1.limbs.len(), n2.limbs.len());
+        let r = self.nat_op_raw(op, n1, n2);
+        debug_assert!(self.nats.is_empty());
+        self.nats = held;
+        let r = match r {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(n)) => Ok(self.mk_nat(n)),
+            Err(e) => Err(e),
+        };
         let di = super::hook::instr_now() - i0;
         self.c.i_natbig += di;
         cnt!(self, n_natbig);
         cnt!(self, n_natopk[op & 15]);
         self.c.i_natopk[op & 15] += di;
-        let ml = n1.limbs.len().max(n2.limbs.len()) as u64;
+        let ml = l1.max(l2) as u64;
         if ml > self.c.l_natopk[op & 15] {
             self.c.l_natopk[op & 15] = ml;
         }

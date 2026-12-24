@@ -556,6 +556,9 @@ pub struct Nm {
     pub inst_tab: Tab64,
     pub sw_cc: bool,
     pub sw_mbeta: bool,
+    pub sw_lc: bool,
+    /// leaf cache (region): (instance + 1, node) -> value of a sort node or a constant node with level arguments
+    pub lc: Vec<(u64, u32)>,
     pub sw_tel: bool,
     /// per constant: its value at the empty level list in the current region (0 = not made)
     pub cval: Vec<u32>,
@@ -564,7 +567,8 @@ pub struct Nm {
     pub lveq_memo: HashMap<(u32, u32), bool>,
     // literals (persistent)
     pub nats: Vec<Nat>,
-    pub nat_map: HashMap<Vec<u64>, u32>,
+    /// hash of the limbs -> ids of the big literals with that hash (compared limb by limb)
+    pub nat_map: HashMap<u64, Vec<u32>>,
     pub blobs: Vec<Vec<u32>>, // code points (Str) or bytes (Bytes), one u32 each
     pub blob_map: HashMap<(bool, Vec<u32>), u32>,
     // nodes (persistent)
@@ -686,6 +690,8 @@ impl Nm {
             inst_tab: Tab64::new(12),
             sw_cc: envb("NM_CC", true),
             sw_mbeta: envb("NM_MBETA", true),
+            sw_lc: envb("NM_LC", true),
+            lc: vec![(0, 0); 1 << 16],
             sw_tel: envb("NM_TEL", true),
             cval: Vec::new(),
             linst_memo: Tab64::new(12),
@@ -739,6 +745,9 @@ impl Nm {
         self.vm.push(VMemo::default());
         self.sp.clear();
         self.sp.push(0);
+        for e in self.lc.iter_mut() {
+            *e = (0, 0);
+        }
         self.vt.clear();
         self.fw.clear();
         self.fw.resize(8, 0);
@@ -1030,11 +1039,18 @@ impl Nm {
 
     // ------------------------------------------------------------ literals
     pub fn big_mk(&mut self, n: Nat) -> u32 {
-        if let Some(&i) = self.nat_map.get(&n.limbs) {
-            return i;
+        let mut h: u64 = n.limbs.len() as u64;
+        for &l in n.limbs.iter() {
+            h = (h.rotate_left(5) ^ l).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         let i = self.nats.len() as u32;
-        self.nat_map.insert(n.limbs.clone(), i);
+        let e = self.nat_map.entry(h).or_default();
+        for &j in e.iter() {
+            if self.nats[j as usize].limbs == n.limbs {
+                return j;
+            }
+        }
+        e.push(i);
         self.nats.push(n);
         i
     }
@@ -1865,7 +1881,9 @@ impl Nm {
             }
             return if m & 1 == 0 { self.fr_make(src, m, lp, 2, 0) } else { self.fr_make(src, m, lp, 1, pend[0]) };
         }
-        debug_assert!(m & OVF == 0);
+        if m & OVF != 0 {
+            return Err(internal("nm: fr_make_n on a mask with the overflow bit"));
+        }
         cnt!(self, fr_calls);
         cnt!(self, fr_n);
         let su = src as usize;
@@ -2388,6 +2406,12 @@ impl Nm {
             if v != 0 {
                 return Ok(v);
             }
+        } else if nd.tag == N_CONST && nd.b == 0 {
+            if let Some(&v) = self.cval.get(nd.a as usize) {
+                if v != 0 && self.sw_cc {
+                    return Ok(v);
+                }
+            }
         }
         self.eval_c(n, env)
     }
@@ -2400,6 +2424,24 @@ impl Nm {
                 if v == 0 {
                     return Err(internal("nm: loose bound variable (eval)"));
                 }
+                Ok(v)
+            }
+            N_SORT | N_CONST if self.sw_lc && (nd.tag == N_SORT || nd.b != 0) => {
+                let inst = if nd.flags & NF_LP != 0 { self.fw[env as usize] } else { 0 };
+                let key = ((inst as u64 + 1) << 32) | n as u64;
+                let i = (key.wrapping_mul(0x9E3779B97F4A7C15) >> 48) as usize;
+                let e = unsafe { *self.lc.get_unchecked(i) };
+                if e.0 == key {
+                    return Ok(e.1);
+                }
+                let v = if nd.tag == N_SORT {
+                    let l = self.linst(nd.a, inst);
+                    self.intern(V_SORT, l, 0, 0)
+                } else {
+                    let ls = self.lsinst(nd.b, inst);
+                    self.intern(V_CONST, nd.a, ls, 0)
+                };
+                self.lc[i] = (key, v);
                 Ok(v)
             }
             N_SORT => {

@@ -65,6 +65,12 @@ pub fn miss(word: u32) {
 pub fn enabled() -> bool {
     std::env::var("NM_FE").map(|v| v == "1").unwrap_or(false)
 }
+/// `NM_FE_DECL=file` (with `NM_KINDSTAT=1`): one line per natively checked record.
+fn decl_out() -> Option<&'static std::sync::Mutex<std::io::BufWriter<std::fs::File>>> {
+    static O: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    O.get_or_init(|| std::env::var("NM_FE_DECL").ok().map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()))))
+        .as_ref()
+}
 
 /// Why the fast path stopped.
 pub enum Fail {
@@ -1116,6 +1122,7 @@ impl Fe {
     /// A theorem, definition or opaque record at a name with no special treatment.
     fn plain(&mut self, c: u32, w: u32, lps: &[u32], ty: u32, vl: u32, kind: u8, hint: (u64, bool)) -> R<()> {
         let t0 = instr_now();
+        let e0 = if decl_out().is_some() { super::hook::ev_snap() } else { [0; 7] };
         let inv = |m: &[u32]| CheckError::Invalid(code_points(m));
         // 1. the name is fresh
         if self.declared(c) {
@@ -1212,7 +1219,20 @@ impl Fe {
                 return Err(internal("nm-fe: eager conversion"));
             }
         }
-        self.st.i_fd += instr_now() - t4;
+        let t5 = instr_now();
+        self.st.i_fd += t5 - t4;
+        if let Some(out) = decl_out() {
+            // per-declaration line (diagnostics): kind, instructions of this record, event deltas, name
+            use std::io::Write;
+            let e1 = super::hook::ev_snap();
+            let name: String = self.render(w).iter().filter_map(|&c| char::from_u32(c)).collect();
+            let mut g = out.lock().unwrap();
+            let _ = write!(g, "0 {} {}", if kind == K_THM { 2 } else { 1 }, t5 - t0);
+            for k in 0..7 {
+                let _ = write!(g, " {}", e1[k] - e0[k]);
+            }
+            let _ = writeln!(g, " {}", name);
+        }
         Ok(())
     }
 
@@ -1619,6 +1639,10 @@ pub fn run<I: CheckerIo>(io: &mut I, a: &Args, file: &Vec<u32>) -> Option<u8> {
     }
     if stats {
         fe.report();
+    }
+    if let Some(o) = decl_out() {
+        use std::io::Write;
+        let _ = o.lock().unwrap().flush();
     }
     match r {
         Ok(()) => {

@@ -394,6 +394,7 @@ pub const PV_X_IOVAL: usize = 26;
 pub const PV_X_IONODE: usize = 27;
 pub const PV_X_EAGER: usize = 28;
 pub const PV_X_ST: usize = 29;
+pub const PV_PROOF_TRUE: usize = 30; // is_proof: the cheap filter said "proof"
 pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
 pub const V_APP: u8 = 11; // N-ary neutral: a=offset of the arguments in `sp`, b=last argument ; head, nargs
 pub const V_PROJ: u8 = 12; // a=struct cid, b=subject ; head=field index
@@ -715,6 +716,8 @@ pub struct Nm {
     pub sw_blet: bool,
     /// NM_CHKMEMO: verdict memo of the lambda-against-Pi check
     pub sw_chkmemo: bool,
+    /// NM_PFULL: `is_proof` by full rows (0: round 6's cheap rows, for measurement)
+    pub sw_pfull: bool,
     /// always-on counters of rare events (see `PV_*`)
     pub pv: [u64; 32],
     /// NM_PROVED: conversion as proved (`cp.rs`)
@@ -870,7 +873,8 @@ impl Nm {
             cheap: false,
             sw_pclass: std::env::var("NM_PCLASS").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 2 }),
             sw_blet: envb("NM_BLET", false),
-            sw_chkmemo: envb("NM_CHKMEMO", false),
+            sw_chkmemo: envb("NM_CHKMEMO", true),
+            sw_pfull: envb("NM_PFULL", true),
             pv: [0; 32],
             sw_cp: false,
             sw_xr: 0xffff,

@@ -364,7 +364,7 @@ impl Nm {
         let key = ((w as u64) << 32) | wa as u64;
         if self.sw_chkmemo {
             let r = self.chkm.get(key);
-            if r != 0 && (r >> 1) >= lvl {
+            if r != 0 && (r >> 1) <= lvl {
                 return Ok(r & 1 == 1);
             }
         }
@@ -1125,6 +1125,22 @@ impl Nm {
         if fl & VF_PRF != 0 {
             return Ok(fl & VF_PRFT != 0);
         }
+        if self.sw_xr & super::cp::XR_PFILTER != 0 && self.sw_io != 0 {
+            // the cheap grade as a filter: "not a proof" carries no claim; a "proof" is then backed by the full rows
+            let saved = self.cheap;
+            self.cheap = true;
+            let r = match self.infer_val_io(v) {
+                Ok(t) if self.tag(t) == V_LAMTY => Ok(false),
+                Ok(t) => self.is_prop_type(t),
+                Err(e) => Err(e),
+            };
+            self.cheap = saved;
+            if !r? {
+                self.vals[v as usize].flags |= VF_PRF;
+                return Ok(false);
+            }
+            self.pv[PV_PROOF_TRUE] += 1;
+        }
         self.pv[PV_ISPROOF_FULL] += 1;
         let i0 = if self.pi_depth == 0 { super::hook::instr_now() } else { 0 };
         self.pi_depth += 1;
@@ -1162,7 +1178,7 @@ impl Nm {
         Ok(self.lv_eq(l, 0))
     }
     pub fn is_proof(&mut self, v: u32) -> R<bool> {
-        if self.sw_proved {
+        if self.sw_proved && self.sw_pfull {
             if self.sw_pclass != 0 {
                 match self.fast_class(v)? {
                     1 if self.sw_pclass == 2 => return Ok(true),

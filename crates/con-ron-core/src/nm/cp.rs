@@ -12,6 +12,8 @@ pub const XR_SAME: u32 = 16; // closure congruence (`same_closure`)
 pub const XR_UF: u32 = 32; // union-find over untyped verdicts on closed values
 pub const XR_GUARD: u32 = 64; // projection out of a structure that may be a Prop
 pub const XR_SPLAZY: u32 = 128; // the telescope walk of a spine stops at the last differing pair
+pub const XR_SPTEL: u32 = 512; // the spine's type is walked as a telescope (same values, fewer closures)
+pub const XR_PFILTER: u32 = 1024; // `is_proof`: the cheap grade may answer "not a proof" before the full rows are made
 pub const XR_TYNP: u32 = 256; // no `is_proof` at a query both of whose sides are types by their tag
 
 impl Nm {
@@ -31,6 +33,7 @@ impl Nm {
         cnt!(self, conv_calls);
         if self.sw_uf != 0 && self.find(a) == self.find(b) {
             cnt!(self, conv_uf);
+            self.pv[PV_X_UF] += 1;
             return Ok(true);
         }
         // pair caches: an untyped verdict (stored 1) holds at every type, a typed one (stored
@@ -43,7 +46,8 @@ impl Nm {
         }
         if self.sw_neg && !self.eager {
             let n = self.neg.get(key);
-            if n != 0 && n == ty.wrapping_add(1) {
+            // a "no" at a type is also a "no" without one (the typed rules include the untyped ones)
+            if n != 0 && (ty == 0 || n == ty.wrapping_add(1)) {
                 cnt!(self, conv_neg);
                 return Ok(false);
             }
@@ -71,7 +75,7 @@ impl Nm {
             }
         } else {
             cnt!(self, conv_false);
-            if !self.eager {
+            if !self.eager && (ty != 0 || self.neg.get(key) == 0) {
                 self.neg.put(key, ty.wrapping_add(1));
             }
         }
@@ -207,24 +211,62 @@ impl Nm {
         self.pv[PV_SPINE] += 1;
         let mut t = self.infer_val(xa.head)?;
         let mut typed = self.tag(t) != V_LAMTY;
+        // the head's type is walked as a telescope (Pi node, frame, pending arguments), as
+        // `infer_app` does: a domain value is made only for a pair that differs, and no Pi
+        // closure per argument; the values are those of the step rule (PO-35)
+        let teln = self.sw_tel && self.sw_trim && self.sw_xr & XR_SPTEL != 0;
+        let mut pbuf = [0u32; 16];
+        let mut pk = 0usize;
+        let mut tel = false;
+        let (mut pn, mut pf) = (0u32, 0u32);
         for k in 0..last {
             let (p, q) = (self.sp[oa + k], self.sp[ob + k]);
-            if typed {
+            if tel {
+                let x = self.nd[pn as usize];
+                if x.tag != N_PI || self.nmask.g(x.b as usize) & OVF != 0 || pk >= 16 {
+                    t = self.eval_n(pn, pf, &pbuf[..pk])?;
+                    tel = false;
+                }
+            }
+            if typed && !tel {
                 let w = if self.tag(t) == V_PI { t } else { self.whnf(t)? };
                 if self.tag(w) == V_PI {
-                    self.pv[PV_SPINE_STEP] += 1;
-                    if p != q {
-                        let d = self.pi_dom(w)?;
-                        if !self.cv(p, q, d)? {
-                            return Ok(false);
+                    let wv = self.vals[w as usize];
+                    if teln && self.nmask.g(wv.a as usize) & OVF == 0 && self.nmask.g(self.nd[wv.a as usize].b as usize) & OVF == 0 {
+                        tel = true;
+                        pn = wv.a;
+                        pf = wv.b;
+                        pk = 0;
+                    } else {
+                        self.pv[PV_SPINE_STEP] += 1;
+                        if p != q {
+                            let d = self.pi_dom(w)?;
+                            if !self.cv(p, q, d)? {
+                                return Ok(false);
+                            }
                         }
+                        if k + 1 < last {
+                            t = self.pi_cod(w, p)?;
+                        }
+                        continue;
                     }
-                    if k + 1 < last {
-                        t = self.pi_cod(w, p)?;
-                    }
-                    continue;
+                } else {
+                    typed = false;
                 }
-                typed = false;
+            }
+            if tel {
+                self.pv[PV_SPINE_STEP] += 1;
+                let x = self.nd[pn as usize];
+                if p != q {
+                    let d = self.eval_n(x.a, pf, &pbuf[..pk])?;
+                    if !self.cv(p, q, d)? {
+                        return Ok(false);
+                    }
+                }
+                pbuf[pk] = if self.nmask.g(x.b as usize) & 1 == 0 { 0 } else { p };
+                pk += 1;
+                pn = x.b;
+                continue;
             }
             if p != q && !self.cv(p, q, 0)? {
                 return Ok(false);

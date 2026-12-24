@@ -14,6 +14,11 @@ pub const XR_GUARD: u32 = 64; // projection out of a structure that may be a Pro
 pub const XR_SPLAZY: u32 = 128; // the telescope walk of a spine stops at the last differing pair
 pub const XR_SPTEL: u32 = 512; // the spine's type is walked as a telescope (same values, fewer closures)
 pub const XR_PFILTER: u32 = 1024; // `is_proof`: the cheap grade may answer "not a proof" before the full rows are made
+pub const XR_ABBREV: u32 = 2048; // round 8: the same-head attempt at abbreviations under a budget (was part of bit 8)
+pub const XR_EAGER: u32 = 4096; // round 8: `eagerReduce` (was part of bit 8)
+pub const XR_SPF: u32 = 8192; // round 8: the memo of failed same-head attempts
+pub const XR_PGATE: u32 = 16384; // round 8: the probe of an open side only against a literal (round 6); 0 = as proved, every open side
+pub const XR_OLDETA: u32 = 32768; // round 8: round 6's recursor eta / partial structure eta / unit eta; 0 = as proved (extMore, unitRule)
 pub const XR_TYNP: u32 = 256; // no `is_proof` at a query both of whose sides are types by their tag
 
 impl Nm {
@@ -27,6 +32,7 @@ impl Nm {
     }
     /// `convT`: `ty` is the type both sides are known to lie in, or 0.
     pub fn cv(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
+        super::dep!(self, 5);
         if a == b {
             return Ok(true);
         }
@@ -136,12 +142,11 @@ impl Nm {
         self.cv(a2, b2, c)
     }
     /// `convUStep`: an untyped comparison that met a lambda.
-    fn conv_u(&mut self, a: u32, b: u32) -> R<bool> {
+    pub fn conv_u(&mut self, a: u32, b: u32) -> R<bool> {
         if a == b {
             return Ok(true);
         }
-        let ta = self.infer_val(a)?;
-        let tb = self.infer_val(b)?;
+        let (ta, tb) = if self.cu_full { (self.infer_val_full(a)?, self.infer_val_full(b)?) } else { (self.infer_val(a)?, self.infer_val(b)?) };
         let (la, lb) = (self.tag(ta) == V_LAMTY, self.tag(tb) == V_LAMTY);
         if !la {
             if ta != tb && !self.check_ty(self.vd(b), tb, ta)? {
@@ -274,6 +279,18 @@ impl Nm {
         }
         Ok(true)
     }
+    /// `extGate`: headed by a recursor applied to at most its major index arguments, or by a
+    /// constructor short of its fields.
+    fn ext_gate(&mut self, v: u32) -> R<bool> {
+        let h = self.vals[self.head_of(v) as usize];
+        if h.tag != V_CONST {
+            return Ok(false);
+        }
+        let k = self.kind(h.a)?;
+        let n = self.nargs(v);
+        let ci = &self.cinfo[h.a as usize];
+        Ok((k == K_REC && n <= ci.mi) || (k == K_CTOR && n < ci.cnp + ci.cnf))
+    }
     /// `setaRule` (S7 as proved): `a` a fully applied constructor of an eta family.
     fn seta_rule(&mut self, a: u32, b: u32) -> R<bool> {
         let h = self.vals[self.head_of(a) as usize];
@@ -285,7 +302,7 @@ impl Nm {
             (ci.cnp, ci.cnf)
         };
         if self.nargs(a) != cnp + cnf {
-            if self.sw_xr & XR_PSETA != 0 {
+            if self.sw_xr & XR_PSETA != 0 && self.sw_xr & XR_OLDETA != 0 {
                 let r = self.try_seta(a, b)?;
                 if r {
                     self.pv[PV_X_PSETA] += 1;
@@ -294,7 +311,10 @@ impl Nm {
             }
             return Ok(false);
         }
-        let tb = self.infer_val(b)?;
+        if self.sw_xr & XR_OLDETA == 0 && self.tag(b) == V_LAM {
+            return Ok(false);
+        }
+        let tb = self.infer_val_p(b)?;
         // `neverPi`: the type value must not be Pi-like before reduction
         let xt = self.vals[tb as usize];
         let never_pi = match xt.tag {
@@ -344,7 +364,9 @@ impl Nm {
                     }
                 }
             }
-            if (probe && self.eager) || (self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0) {
+            let eg = self.sw_xr & XR_EAGER != 0 && self.eager;
+            let gate = self.sw_xr & XR_PGATE != 0;
+            if eg || (self.vals[a as usize].vd == 0 && self.vals[b as usize].vd == 0) {
                 if let Some(a2) = self.reduce_nat(a)? {
                     a = self.whnf_core(a2, true)?;
                     continue;
@@ -353,11 +375,13 @@ impl Nm {
                     b = self.whnf_core(b2, true)?;
                     continue;
                 }
-            } else if probe && self.sw_natopen != 0 {
+            } else {
+                // a closed side is computed alone (proved); an open side under the budget (bit 8)
+                let pr = probe && self.sw_natopen != 0;
                 let (ca, cb) = (self.vals[a as usize].vd == 0, self.vals[b as usize].vd == 0);
                 let ra = if ca {
                     self.reduce_nat(a)?
-                } else if Self::is_lit_tag(tb) {
+                } else if pr && (!gate || Self::is_lit_tag(tb)) {
                     let r = self.reduce_nat_probe(a)?;
                     if r.is_some() {
                         self.pv[PV_X_PROBE] += 1;
@@ -372,7 +396,7 @@ impl Nm {
                 }
                 let rb = if cb {
                     self.reduce_nat(b)?
-                } else if Self::is_lit_tag(ta) {
+                } else if pr && (!gate || Self::is_lit_tag(ta)) {
                     let r = self.reduce_nat_probe(b)?;
                     if r.is_some() {
                         self.pv[PV_X_PROBE] += 1;
@@ -414,9 +438,9 @@ impl Nm {
                         let x = self.unfold(b)?.unwrap();
                         b = self.whnf_core(x, true)?;
                     } else {
-                        if ca == cb && (reg || (probe && self.sw_abbrev != 0)) && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
+                        if ca == cb && (reg || (self.sw_xr & XR_ABBREV != 0 && self.sw_abbrev != 0)) && ta == V_APP && tb == V_APP && self.nargs(a) == self.nargs(b) {
                             let key = Self::pkey(a, b);
-                            if self.spf.get(key) == 0 {
+                            if self.sw_xr & XR_SPF == 0 || self.spf.get(key) == 0 {
                                 cnt!(self, conv_spine);
                                 let ok = if reg {
                                     self.app_rule(a, b)?
@@ -444,7 +468,9 @@ impl Nm {
                                     cnt!(self, conv_spine_ok);
                                     return Ok(true);
                                 }
-                                self.spf.put(key, 1);
+                                if self.sw_xr & XR_SPF != 0 {
+                                    self.spf.put(key, 1);
+                                }
                             }
                         }
                         let x = self.unfold(a)?.unwrap();
@@ -480,6 +506,31 @@ impl Nm {
             if self.lam_rule(a, b, ty)? {
                 return Ok(true);
             }
+        }
+        if self.sw_xr & XR_OLDETA == 0 {
+            // as proved: extMore, setaRule both ways, unitRule
+            if self.sw_xr & (XR_RECETA | XR_PSETA) != 0 && (self.ext_gate(a)? || self.ext_gate(b)?) {
+                let r = if ty != 0 {
+                    let w = if self.tag(ty) == V_PI { ty } else { self.whnf(ty)? };
+                    if self.tag(w) == V_PI { self.lam_rule(a, b, ty)? } else { false }
+                } else {
+                    self.pv[PV_CONVU] += 1;
+                    self.conv_u(a, b)?
+                };
+                if r {
+                    self.pv[PV_X_RECETA] += 1;
+                    return Ok(true);
+                }
+            }
+            if self.seta_rule(a, b)? || self.seta_rule(b, a)? {
+                cnt!(self, conv_seta);
+                return Ok(true);
+            }
+            if self.sw_xr & XR_UNIT != 0 && self.unit_rule(a, b, ty)? {
+                self.pv[PV_X_UNIT] += 1;
+                return Ok(true);
+            }
+            return Ok(false);
         }
         if self.sw_xr & XR_RECETA != 0 {
             let fl = if ty != 0 { ST } else { 0 };

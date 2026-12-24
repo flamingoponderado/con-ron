@@ -49,6 +49,7 @@ impl Nm {
     }
 
     fn whnf_core_run(&mut self, v0: u32) -> R<u32> {
+        super::dep!(self, 3);
         let mut cur = v0;
         let mut trail: Vec<u32> = Vec::new();
         loop {
@@ -182,6 +183,7 @@ impl Nm {
 
     /// Full weak-head normal form (whnf-core, Nat literal acceleration, delta).
     pub fn whnf(&mut self, v0: u32) -> R<u32> {
+        super::dep!(self, 4);
         if Self::is_whnf_tag(self.tag(v0)) {
             return Ok(v0);
         }
@@ -773,7 +775,7 @@ impl Nm {
             (ci.lps, ci.nlps, ci.eta)
         };
         if isk {
-            let r = self.infer_val(major);
+            let r = self.infer_val_p(major);
             let tm = match self.soft(r)? {
                 Some(t) => t,
                 None => return Ok(major),
@@ -796,7 +798,7 @@ impl Nm {
             let fab = self.apply_all(c, &args[0..cnp as usize])?;
             if self.sw_kty {
                 // the official kernel's check: the fabricated constructor's type against the major's
-                let tf = self.infer_val(fab)?;
+                let tf = self.infer_val_p(fab)?;
                 if !self.conv_ty(tmaj, tf)? {
                     return Ok(major);
                 }
@@ -819,7 +821,7 @@ impl Nm {
         if tc != rl.ctor || clps != tlps {
             return Ok(major);
         }
-        let r = self.infer_val(major);
+        let r = self.infer_val_p(major);
         let tm = match self.soft(r)? {
             Some(t) => t,
             None => return Ok(major),
@@ -957,6 +959,7 @@ impl Nm {
 
     /// One iota step on a spine whose head is a recursor (over-application included).
     pub fn iota(&mut self, v: u32) -> R<Option<u32>> {
+        super::dep!(self, 3);
         let h = self.head_of(v);
         let hv = self.vals[h as usize];
         let rec = hv.a;

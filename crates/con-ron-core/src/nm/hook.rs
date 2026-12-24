@@ -242,7 +242,7 @@ pub fn report() {
         m.on, m.sw_lamty, m.sw_iota, m.sw_kty, m.sw_pi1, m.sw_pifast, m.sw_uf, m.sw_retain, m.sw_trim, m.sw_neg, m.flush_limit
     );
     eprintln!("NM proved={} cp={} xr={} iograde={} pclass={} uf={} blet={} subst={} ltx={}", m.sw_proved, m.sw_cp, m.sw_xr, m.sw_io, m.sw_pclass, m.sw_uf, m.sw_blet, m.sw_subst, m.sw_ltx);
-    for (i, nm) in ["guard_prop_eval", "guard_prop_use", "proj_typed", "lamty_both", "lamty_conv", "chk_lam", "chk_lam_deep", "lamty_applied", "lamty_infer", "proof_lamty", "rescue_lamty", "blet", "is_proof_full", "guard_eval", "conv_u", "ext_rule", "spine_walks", "spine_steps", "x_unit_eta", "x_rec_eta", "x_partial_seta", "x_nat_probe", "x_abbrev_spine", "x_same_closure", "x_uf_hit", "x_ty_flag", "x_io_val", "x_io_node", "x_eager", "x_st_pos", "proof_filter_true"].iter().enumerate() {
+    for (i, nm) in ["guard_prop_eval", "guard_prop_use", "proj_typed", "lamty_both", "lamty_conv", "chk_lam", "chk_lam_deep", "lamty_applied", "lamty_infer", "proof_lamty", "rescue_lamty", "blet", "is_proof_full", "guard_eval", "conv_u", "ext_rule", "spine_walks", "spine_steps", "x_unit_eta", "x_rec_eta", "x_partial_seta", "x_nat_probe", "x_abbrev_spine", "x_same_closure", "x_uf_hit", "x_ty_flag", "x_io_val", "x_io_node", "x_eager", "x_st_pos", "proof_filter_true", "io_err_lam", "io_err_head"].iter().enumerate() {
         eprintln!("NMPV {:<18} {}", nm, m.pv[i]);
     }
     e("ns_in_nm", unsafe { NM_NS });
@@ -291,6 +291,19 @@ pub fn report() {
     e("conv_quick", c.conv_quick);
     e("conv_true", c.conv_true);
     e("conv_false", c.conv_false);
+    eprintln!("NM depth max [eval/apply, infer(node)+check_lam, infer_val, whnf_core+iota, whnf, cv, is_proof, all]: {:?} native stack bytes {}", m.dpm, m.sp_max);
+    #[allow(static_mut_refs)]
+    unsafe {
+        let p = super::PCS;
+        e("pc_lookup", p[0]);
+        e("pc_above", p[1]);
+        e("pc_below", p[2]);
+        eprintln!("NM pc_hist index 0..14,15+ {:?}", &p[4..20]);
+        eprintln!("NM pc_hist frame size 0..14,15+ {:?}", &p[20..36]);
+    }
+    e("pc_copy", c.pc_copy);
+    e("pc_copy_all", c.pc_copy_all);
+    e("pc_skip", c.pc_skip);
     e("conv_lazy_steps", c.conv_lazy_steps);
     e("conv_spine", c.conv_spine);
     e("conv_spine_ok", c.conv_spine_ok);

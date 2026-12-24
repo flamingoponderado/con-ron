@@ -124,6 +124,7 @@ pub struct Stat {
     pub i_old: u64,
     pub i_decl: u64,
     pub bytes: u64,
+    pub hc_hit: [u64; 16],
 }
 
 pub struct Fe {
@@ -145,6 +146,9 @@ pub struct Fe {
     ll1: Vec<u32>,
     n_ie: u32,
     base: u32,
+    /// export expression index -> node id (round 8)
+    xi: Vec<u32>,
+    dup: Option<Box<DupStat>>,
     line_no: u64,
     // classification
     special: HashSet<u32>,
@@ -175,6 +179,14 @@ pub struct Fe {
     d_miss: u32,
     parse_only: bool,
     pub st: Stat,
+}
+
+/// Measurement only (`NM_FE_DUPSTAT`): classes of export lines that are equal INCLUDING binder
+/// names and binder info (children compared by their exact class).
+pub struct DupStat {
+    map: HashMap<(u8, u32, u32, u32, u32, u8), u32>,
+    xe: Vec<u32>,
+    by_tag: [[u64; 3]; 16],
 }
 
 macro_rules! lit {
@@ -569,14 +581,57 @@ impl Fe {
         if rng <= 63 {
             mask &= (1u64 << rng) - 1;
         }
+        let id = m.nd.len() as u32;
         m.nd.push(Node { a, b, c, tag, flags, rng: rng.min(65535) as u16 });
         // a and b are child nodes for every tag this builder is called with (app, binder, let)
         m.nmask.push_from(mask, a as usize, b as usize);
         m.nps.push(ps);
+        if m.hc {
+            m.node_ins(id);
+        }
+        self.xi.push(id);
         self.n_ie += 1;
     }
     #[inline(always)]
+    fn dx(&self, i: u32) -> u32 {
+        match &self.dup {
+            Some(d) => d.xe[i as usize],
+            None => 0,
+        }
+    }
+    #[inline(never)]
+    fn dnote(&mut self, tag: u8, a: u32, b: u32, c: u32, name: u32, bi: u8) {
+        if let Some(d) = &mut self.dup {
+            let next = d.map.len() as u32;
+            let e = *d.map.entry((tag, a, b, c, name, bi)).or_insert(next);
+            d.by_tag[tag as usize & 15][0] += 1;
+            if e != next {
+                d.by_tag[tag as usize & 15][1] += 1;
+            }
+            d.xe.push(e);
+        }
+    }
+    /// Option Z: the node with this structural key exists already; the export index maps to it.
+    #[inline(always)]
+    fn hit(&mut self, tag: u8, a: u32, b: u32, c: u32) -> bool {
+        let m = self.m();
+        if !m.hc {
+            return false;
+        }
+        let id = m.node_find(tag, a, b, c);
+        if id == 0 {
+            return false;
+        }
+        self.xi.push(id);
+        self.n_ie += 1;
+        self.st.hc_hit[tag as usize & 15] += 1;
+        true
+    }
+    #[inline(always)]
     fn add_app(&mut self, f: u32, a: u32) {
+        if self.hit(N_APP, f, a, 0) {
+            return;
+        }
         let m = self.m();
         let (nf, na) = (m.nd[f as usize], m.nd[a as usize]);
         let mask = m.nmask.g(f as usize) | m.nmask.g(a as usize);
@@ -587,6 +642,9 @@ impl Fe {
     }
     #[inline(always)]
     fn add_bind(&mut self, tag: u8, t: u32, b: u32) {
+        if self.hit(tag, t, b, 0) {
+            return;
+        }
         let m = self.m();
         let (nt, nb) = (m.nd[t as usize], m.nd[b as usize]);
         let mask = m.nmask.g(t as usize) | Nm::shift_down(m.nmask.g(b as usize));
@@ -595,6 +653,9 @@ impl Fe {
         self.push(tag, t, b, 0, fl, (nt.rng as u32).max(rng_dec(nb.rng)), mask, ps);
     }
     fn add_let(&mut self, t: u32, v: u32, b: u32) {
+        if self.hit(N_LET, t, v, b) {
+            return;
+        }
         let m = self.m();
         let (nt, nv, nb) = (m.nd[t as usize], m.nd[v as usize], m.nd[b as usize]);
         let mask = m.nmask.g(t as usize) | m.nmask.g(v as usize) | Nm::shift_down(m.nmask.g(b as usize));
@@ -605,14 +666,25 @@ impl Fe {
         self.push(N_LET, t, v, b, fl, rng, mask, ps);
     }
     fn add_bvar(&mut self, i: u32) {
+        if self.hit(N_BVAR, i, 0, 0) {
+            return;
+        }
         let mask = if i < 63 { 1u64 << i } else { OVF };
         let m = self.m();
+        let id = m.nd.len() as u32;
         m.nd.push(Node { a: i, b: 0, c: 0, tag: N_BVAR, flags: NF_OK, rng: (i + 1).min(65535) as u16 });
         m.nmask.push(mask);
         m.nps.push(0);
+        if m.hc {
+            m.node_ins(id);
+        }
+        self.xi.push(id);
         self.n_ie += 1;
     }
     fn add_sort(&mut self, l: u32) -> F<()> {
+        if self.hit(N_SORT, l, 0, 0) {
+            return Ok(());
+        }
         let ps = self.lv_pset(l)?;
         let f = if self.m().lv[l as usize].flags & LF_PARAM != 0 { NF_LP } else { 0 };
         self.push(N_SORT, l, 0, 0, f | NF_OK, 0, 0, ps);
@@ -631,6 +703,13 @@ impl Fe {
     }
     fn add_const(&mut self, ni: u32, ls: u32) -> F<()> {
         let c = self.cid_of_name(ni);
+        if self.hit(N_CONST, c, ls, 0) {
+            if self.declared(c) {
+                let id = *self.xi.last().unwrap();
+                self.m().nd[id as usize].flags |= NF_OK;
+            }
+            return Ok(());
+        }
         let ps = self.ll_pset(ls)?;
         let mut f = if self.m().ll_idx[ls as usize].2 { NF_LP } else { 0 };
         if self.declared(c) {
@@ -641,6 +720,9 @@ impl Fe {
     }
     fn add_proj(&mut self, ni: u32, idx: u32, x: u32) {
         let c = self.cid_of_name(ni);
+        if self.hit(N_PROJ, c, x, idx) {
+            return;
+        }
         let m = self.m();
         let nx = m.nd[x as usize];
         let mut f = nx.flags & NF_LP;
@@ -663,6 +745,7 @@ impl Fe {
         if self.lits(k) {
             m.nd[n as usize].flags |= NF_OK;
         }
+        self.xi.push(n);
         self.n_ie += 1;
     }
     /// The level list of a constant's universe arguments (export level indices).
@@ -707,7 +790,6 @@ impl Fe {
         }
         let mut q = 0usize;
         let n_ie = self.n_ie;
-        let base = self.base;
         match s[2] {
             b'a' => {
                 lit!(s, q, b"{\"app\":{\"arg\":");
@@ -720,10 +802,15 @@ impl Fe {
                 if i != n_ie || a >= n_ie || f >= n_ie {
                     return 0;
                 }
-                self.add_app(f + base, a + base);
+                if self.dup.is_some() {
+                    let (x, y) = (self.dx(f), self.dx(a));
+                    self.dnote(N_APP, x, y, 0, 0, 0);
+                }
+                self.add_app(self.xi[f as usize], self.xi[a as usize]);
             }
             b'f' => {
                 lit!(s, q, b"{\"forallE\":{\"binderInfo\":\"");
+                let q0 = q;
                 q = binder_info(s, q);
                 if q == 0 {
                     return 0;
@@ -740,7 +827,11 @@ impl Fe {
                 if i != n_ie || bd >= n_ie || t >= n_ie {
                     return 0;
                 }
-                self.add_bind(N_PI, t + base, bd + base);
+                if self.dup.is_some() {
+                    let (x, y) = (self.dx(t), self.dx(bd));
+                    self.dnote(N_PI, x, y, 0, _n, s[q0 + 2]);
+                }
+                self.add_bind(N_PI, self.xi[t as usize], self.xi[bd as usize]);
             }
             b'c' => {
                 lit!(s, q, b"{\"const\":{\"name\":");
@@ -774,6 +865,10 @@ impl Fe {
                     // nothing was pushed
                     return 0;
                 }
+                if self.dup.is_some() {
+                    let c = self.cid_of_name(n);
+                    self.dnote(N_CONST, c, ls, 0, 0, 0);
+                }
             }
             b'b' => {
                 lit!(s, q, b"{\"bvar\":");
@@ -784,6 +879,7 @@ impl Fe {
                 if i != n_ie {
                     return 0;
                 }
+                self.dnote(N_BVAR, k, 0, 0, 0, 0);
                 self.add_bvar(k);
             }
             b'i' if s[3] == b'n' => {
@@ -830,6 +926,7 @@ impl Fe {
                 match s[q + 2] {
                     b'l' if s[q + 3] == b'a' => {
                         lit!(s, q, b",\"lam\":{\"binderInfo\":\"");
+                        let q0 = q;
                         q = binder_info(s, q);
                         if q == 0 {
                             return 0;
@@ -844,7 +941,11 @@ impl Fe {
                         if bd >= n_ie || t >= n_ie {
                             return 0;
                         }
-                        self.add_bind(N_LAM, t + base, bd + base);
+                        if self.dup.is_some() {
+                            let (x, y) = (self.dx(t), self.dx(bd));
+                            self.dnote(N_LAM, x, y, 0, _n, s[q0 + 2]);
+                        }
+                        self.add_bind(N_LAM, self.xi[t as usize], self.xi[bd as usize]);
                     }
                     b'l' => {
                         lit!(s, q, b",\"letE\":{\"body\":");
@@ -852,6 +953,7 @@ impl Fe {
                         lit!(s, q, b",\"name\":");
                         let _n = num!(s, q);
                         lit!(s, q, b",\"nondep\":");
+                        let nd = s[q];
                         if s[q..].starts_with(b"false") {
                             q += 5;
                         } else if s[q..].starts_with(b"true") {
@@ -867,7 +969,11 @@ impl Fe {
                         if bd >= n_ie || t >= n_ie || v >= n_ie {
                             return 0;
                         }
-                        self.add_let(t + base, v + base, bd + base);
+                        if self.dup.is_some() {
+                            let (x, y, z) = (self.dx(t), self.dx(v), self.dx(bd));
+                            self.dnote(N_LET, x, y, z, _n, nd);
+                        }
+                        self.add_let(self.xi[t as usize], self.xi[v as usize], self.xi[bd as usize]);
                     }
                     b's' if s[q + 3] == b't' => return 0,
                     b's' => {
@@ -881,6 +987,7 @@ impl Fe {
                         if self.add_sort(l).is_err() {
                             return 0;
                         }
+                        self.dnote(N_SORT, l, 0, 0, 0, 0);
                     }
                     b'p' => {
                         lit!(s, q, b",\"proj\":{\"idx\":");
@@ -893,7 +1000,11 @@ impl Fe {
                         if x >= n_ie || (n as usize) >= self.ncid.len() {
                             return 0;
                         }
-                        self.add_proj(n, k, x + base);
+                        if self.dup.is_some() {
+                            let (c, y) = (self.cid_of_name(n), self.dx(x));
+                            self.dnote(N_PROJ, c, y, k, 0, 0);
+                        }
+                        self.add_proj(n, k, self.xi[x as usize]);
                     }
                     _ => return 0,
                 }
@@ -906,7 +1017,7 @@ impl Fe {
     // ------------------------------------------------------------ every other line
     fn ie(&self, i: u64) -> F<u32> {
         if i < self.n_ie as u64 {
-            Ok(i as u32 + self.base)
+            Ok(self.xi[i as usize])
         } else {
             Err(merr(text::cat(cps("undefined expr index "), &text::u64_str(i)), self.line_no + 1))
         }
@@ -926,6 +1037,29 @@ impl Fe {
         }
     }
     fn slow_expr(&mut self, i: u64, e: &ExprRec) -> F<()> {
+        self.slow_expr_go(i, e)?;
+        if self.dup.is_some() {
+            let id = *self.xi.last().unwrap();
+            let nd = self.m().nd[id as usize];
+            let x = |s: &Self, i: &u64| s.dx(*i as u32);
+            let bic = |b: &scan_records::BinderInfoRec| match b {
+                scan_records::BinderInfoRec::Default => b'f',
+                scan_records::BinderInfoRec::Implicit => b'p',
+                scan_records::BinderInfoRec::StrictImplicit => b'r',
+                scan_records::BinderInfoRec::InstImplicit => b's',
+            };
+            match e {
+                ExprRec::App(f, a) => self.dnote(N_APP, x(self, f), x(self, a), 0, 0, 0),
+                ExprRec::Lam(n, bi, t, b) => self.dnote(N_LAM, x(self, t), x(self, b), 0, *n as u32, bic(bi)),
+                ExprRec::ForallE(n, bi, t, b) => self.dnote(N_PI, x(self, t), x(self, b), 0, *n as u32, bic(bi)),
+                ExprRec::LetE(n, t, v, b, nd) => self.dnote(N_LET, x(self, t), x(self, v), x(self, b), *n as u32, if *nd { b't' } else { b'f' }),
+                ExprRec::Proj(_, ix, y) => self.dnote(N_PROJ, nd.a, x(self, y), *ix as u32, 0, 0),
+                _ => self.dnote(nd.tag, nd.a, nd.b, nd.c, 0, 0),
+            }
+        }
+        Ok(())
+    }
+    fn slow_expr_go(&mut self, i: u64, e: &ExprRec) -> F<()> {
         if i < self.n_ie as u64 {
             return Err(merr(export_c::rebound_error(&cps("expression"), i), self.line_no + 1));
         }
@@ -1113,7 +1247,7 @@ impl Fe {
         };
         self.st.decls_nm += 1;
         let c = self.cid_of_name(cv.name as u32);
-        let (ty, vl) = (cv.ty as u32 + self.base, val as u32 + self.base);
+        let (ty, vl) = (self.xi[cv.ty as usize], self.xi[val as usize]);
         let label = match kind {
             K_THM => "theorem",
             K_DEFN => "def",
@@ -1441,7 +1575,7 @@ impl Fe {
         let mut roots: Vec<u32> = Vec::new();
         for &i in ies.iter() {
             if i < self.n_ie as u64 {
-                let n = i as u32 + self.base;
+                let n = self.xi[i as usize];
                 roots.push(n);
                 let h = self.to_cr(n)?;
                 id_table_insert(&mut self.sd.exprs, i, h);
@@ -1611,6 +1745,22 @@ impl Fe {
         e("pset_union_slow", s.pun_slow);
         e("psets", self.psets.len() as u64);
         e("rt_nodes", m.rt_next as u64);
+        e("hc", m.hc as u64);
+        e("nodes_made", (m.nd.len() - self.base as usize) as u64);
+        e("hc_slots", m.nhc.len() as u64);
+        e("hc_entries", m.nhc_n as u64);
+        e("B_xi", (self.xi.capacity() * 4) as u64);
+        e("B_hc", (m.nhc.len() * 4) as u64);
+        const TN: [&str; 16] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15"];
+        for t in 0..16 {
+            let dl = self.dup.as_ref().map(|d| d.by_tag[t]).unwrap_or([0; 3]);
+            if s.hc_hit[t] != 0 || dl[0] != 0 {
+                eprintln!("NMFE dup tag {} ({}): lines {} structural-dup {} exact-dup {}", t, TN[t], dl[0], s.hc_hit[t], dl[1]);
+            }
+        }
+        if let Some(d) = &self.dup {
+            e("exact_classes", d.map.len() as u64);
+        }
         e("B_nodes", (m.nd.capacity() * 16) as u64);
         e("B_nmask", (m.nmask.bytes()) as u64);
         e("B_nps", (m.nps.capacity() * 2) as u64);
@@ -1842,6 +1992,8 @@ fn setup<I: CheckerIo>(io: &mut I, a: &Args) -> Option<Box<Fe>> {
         ll1: vec![0],
         n_ie: 0,
         base: rt as u32,
+        xi: Vec::new(),
+        dup: if std::env::var_os("NM_FE_DUPSTAT").is_some() { Some(Box::new(DupStat { map: HashMap::new(), xe: Vec::new(), by_tag: [[0; 3]; 16] })) } else { None },
         line_no: 0,
         special,
         eager,

@@ -19,6 +19,64 @@ use crate::ron::nat::{self, Nat};
 /// Event counters are compiled in only when the build sets `NM_BUILD_STATS` (the measured
 /// binary carries none).
 pub const STATS: bool = option_env!("NM_BUILD_STATS").is_some();
+/// Round 8 build variants (task 3).  `NM_BUILD_FRORD`: frame entries by INCREASING de Bruijn
+/// index, built with lowest-set-bit walks (no count-leading-zeros, no rank query per copied
+/// entry).  `NM_BUILD_POPK`: the rank query is a clear-lowest-bit loop instead of a population
+/// count.
+pub static mut PCS: [u64; 40] = [0; 40];
+/// `NM_BUILD_NOCLZ`: count-leading-zeros in plain arithmetic (binary search), as a compiler
+/// without the instruction would have it.
+pub const NOCLZ: bool = option_env!("NM_BUILD_NOCLZ").is_some();
+#[inline(always)]
+pub fn hibit(x: u64) -> u32 {
+    // index of the highest set bit; x != 0
+    if NOCLZ {
+        let mut x = x;
+        let mut r = 0u32;
+        if x >> 32 != 0 {
+            x >>= 32;
+            r += 32;
+        }
+        if x >> 16 != 0 {
+            x >>= 16;
+            r += 16;
+        }
+        if x >> 8 != 0 {
+            x >>= 8;
+            r += 8;
+        }
+        if x >> 4 != 0 {
+            x >>= 4;
+            r += 4;
+        }
+        if x >> 2 != 0 {
+            x >>= 2;
+            r += 2;
+        }
+        if x >> 1 != 0 {
+            r += 1;
+        }
+        r
+    } else {
+        63 - x.leading_zeros()
+    }
+}
+pub const FRORD: bool = option_env!("NM_BUILD_FRORD").is_some();
+pub const POPK: bool = option_env!("NM_BUILD_POPK").is_some();
+#[inline(always)]
+pub fn popc(x: u64) -> u32 {
+    if POPK {
+        let mut x = x;
+        let mut n = 0u32;
+        while x != 0 {
+            x &= x - 1;
+            n += 1;
+        }
+        n
+    } else {
+        x.count_ones()
+    }
+}
 /// Debug build (`NM_BUILD_CTX`): a stack of (what, value, value) contexts, printed when `NM_MAXVALS` trips.
 pub const CTX: bool = option_env!("NM_BUILD_CTX").is_some();
 pub static mut CTXS: Vec<(&'static str, u32, u32)> = Vec::new();
@@ -45,6 +103,49 @@ macro_rules! ctx_pop {
 pub(crate) use ctx;
 pub(crate) use ctx_pop;
 #[macro_export]
+/// Stats builds: logical recursion depth of a function family and the native stack extent.
+pub struct DG(pub *mut Nm, pub usize);
+impl Drop for DG {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if STATS {
+            unsafe {
+                (*self.0).dp[self.1] -= 1;
+                (*self.0).dp[7] -= 1;
+            }
+        }
+    }
+}
+macro_rules! dep {
+    ($s:expr, $k:expr) => {
+        let _dg = if $crate::nm::STATS {
+            let p = $s as *mut $crate::nm::Nm;
+            let mark = 0u8;
+            let a = &mark as *const u8 as usize;
+            unsafe {
+                let m = &mut *p;
+                m.dp[$k] += 1;
+                m.dp[7] += 1;
+                if m.dp[$k] > m.dpm[$k] {
+                    m.dpm[$k] = m.dp[$k];
+                }
+                if m.dp[7] > m.dpm[7] {
+                    m.dpm[7] = m.dp[7];
+                }
+                if m.sp_top == 0 || m.dp[7] == 1 {
+                    m.sp_top = a;
+                }
+                if m.sp_top > a && m.sp_top - a > m.sp_max {
+                    m.sp_max = m.sp_top - a;
+                }
+            }
+            Some($crate::nm::DG(p, $k))
+        } else {
+            None
+        };
+    };
+}
+pub(crate) use dep;
 macro_rules! cnt {
     ($s:expr, $f:ident) => {
         if $crate::nm::STATS {
@@ -394,6 +495,7 @@ pub const PV_X_IOVAL: usize = 26;
 pub const PV_X_IONODE: usize = 27;
 pub const PV_X_EAGER: usize = 28;
 pub const PV_X_ST: usize = 29;
+pub const PV_IO_ERR: usize = 31; // round 8: the cheap grade as proved met a lambda (31) / a thunk head that is no redex (32)
 pub const PV_PROOF_TRUE: usize = 30; // is_proof: the cheap filter said "proof"
 pub const V_LAMTY: u8 = 10; // a=lam node, b=frame : the type of that lambda
 pub const V_APP: u8 = 11; // N-ary neutral: a=offset of the arguments in `sp`, b=last argument ; head, nargs
@@ -627,6 +729,13 @@ pub struct Cnt {
     pub eta_infer: u64,
     pub force: u64,
     pub xchk_bad: u64,
+    pub pc_lookup: u64,
+    pub pc_above: u64,
+    pub pc_below: u64,
+    pub pc_hist: [u64; 16],
+    pub pc_copy: u64,
+    pub pc_copy_all: u64,
+    pub pc_skip: u64,
 }
 
 pub struct Nm {
@@ -716,10 +825,18 @@ pub struct Nm {
     pub sw_blet: bool,
     /// NM_CHKMEMO: verdict memo of the lambda-against-Pi check
     pub sw_chkmemo: bool,
+    /// round 8: `check_lam` memo as proved (key = (closure, type as given), level from the closure and the type)
+    pub sw_chkp: bool,
+    pub io_strict: bool,
+    /// round 8: an applied lambda's type by `subst` on the body's FULL type at the canonical variable (16.7 item 1 (i))
+    pub sw_bsub: bool,
+    /// round 8: closure congruence in its provable form (16.7 item 2)
+    pub sw_samep: bool,
+    pub cu_full: bool,
     /// NM_PFULL: `is_proof` by full rows (0: round 6's cheap rows, for measurement)
     pub sw_pfull: bool,
     /// always-on counters of rare events (see `PV_*`)
-    pub pv: [u64; 32],
+    pub pv: [u64; 34],
     /// NM_PROVED: conversion as proved (`cp.rs`)
     pub sw_cp: bool,
     /// NM_XR: rules outside the proved machine (`cp::XR_*`)
@@ -772,6 +889,17 @@ pub struct Nm {
     pub rt_next: u32,
     pub rt_end: u32,
     pub nps: Vec<u16>,
+    /// round 8, option Z (`NM_HC`): nodes hash-consed on (tag, a, b, c); slot = node id, 0 = empty
+    pub hc: bool,
+    pub nhc: Vec<u32>,
+    pub nhc_bits: u32,
+    pub nhc_n: usize,
+    pub nhc_slot: usize,
+    pub nhc_probes: u64,
+    pub dp: [u32; 8],
+    pub dpm: [u32; 8],
+    pub sp_top: usize,
+    pub sp_max: usize,
 }
 
 pub static mut NM: *mut Nm = std::ptr::null_mut();
@@ -874,8 +1002,13 @@ impl Nm {
             sw_pclass: std::env::var("NM_PCLASS").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(if envb("NM_PROVED", false) { 0 } else { 2 }),
             sw_blet: envb("NM_BLET", false),
             sw_chkmemo: envb("NM_CHKMEMO", true),
+            sw_chkp: envb("NM_CHKP", false),
+            io_strict: false,
+            sw_bsub: envb("NM_BSUB", false),
+            sw_samep: envb("NM_SAMEP", false),
+            cu_full: false,
             sw_pfull: envb("NM_PFULL", true),
-            pv: [0; 32],
+            pv: [0; 34],
             sw_cp: false,
             sw_xr: 0xffff,
             cval: Vec::new(),
@@ -910,17 +1043,53 @@ impl Nm {
             c: Cnt::default(),
             fe_mode: false,
             fe_ingest: false,
+            hc: envb("NM_HC", true),
+            nhc: vec![0; 1usize << std::env::var("NM_HC_BITS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20)],
+            nhc_bits: std::env::var("NM_HC_BITS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20),
+            nhc_n: 0,
+            nhc_slot: 0,
+            nhc_probes: 0,
+            dp: [0; 8],
+            dpm: [0; 8],
+            sp_top: 0,
+            sp_max: 0,
             rt_next: 0,
             rt_end: 0,
             nps: Vec::new(),
         };
         // NM_PROVED: 1 = exactly the proved machine; 2 = the proved rules with the rules
         // outside it kept on (NM_XR), the cheap grade (NM_IOGRADE) and the readers (NM_PCLASS)
+        m.io_strict = m.sw_io & tc::IO_STRICT != 0;
         let pl = std::env::var("NM_PROVED").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
         let has = |n: &str| std::env::var_os(n).is_some();
         if pl >= 1 {
             m.sw_cp = envb("NM_CP", true);
-            m.sw_xr = std::env::var("NM_XR").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if pl >= 2 { 0xffff } else { 0 });
+            // round 8: level 2 = round 7's Y with the rules proved since in their proved form
+            // (no literal gate on the probe, extMore / unitRule in place of round 6's eta rules)
+            m.sw_xr = std::env::var("NM_XR").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if pl >= 2 { 0x7fff } else { 0 });
+            // round 8: level 1 = the machine proved at ~/cp-nm 2702321 (PROOF-ARCH 16): guard rows,
+            // unit eta, extMore, Nat probe and abbreviation attempt under budget 32, no is_proof
+            // at sort/Pi pairs, is_proof filter, cheap grade as proved at the proved sites,
+            // check_lam memo keyed (closure, A)
+            if pl == 1 && !has("NM_XR") {
+                m.sw_xr = 3407;
+            }
+            if pl == 1 && !has("NM_IOGRADE") {
+                m.sw_io = 24;
+                m.io_strict = true;
+            }
+            if !has("NM_CHKP") {
+                m.sw_chkp = true;
+            }
+            if !has("NM_NATOPEN") {
+                m.sw_natopen = 32;
+            }
+            if !has("NM_ABBREV") {
+                m.sw_abbrev = 32;
+            }
+            if m.sw_bsub {
+                m.sw_subst = 2;
+            }
             if pl >= 2 {
                 if !has("NM_IOGRADE") {
                     m.sw_io = 7;
@@ -1425,10 +1594,75 @@ impl Nm {
         }
         r
     }
+    /// Option Z.  The structural key of a node is (tag, a, b, c) with c = 0 for an application
+    /// (its `c` is derived).  Two multiplications, no wide product.
+    #[inline(always)]
+    pub fn node_hash(tag: u8, a: u32, b: u32, c: u32) -> u64 {
+        let h = ((a as u64) | ((b as u64) << 32)).wrapping_mul(0x9E3779B97F4A7C15);
+        (h ^ (h >> 29) ^ ((c as u64) | ((tag as u64) << 32))).wrapping_mul(0xC2B2AE3D27D4EB4F)
+    }
+    /// The node with this key, or 0; then `nhc_slot` is the empty slot where it belongs.
+    #[inline(always)]
+    pub fn node_find(&mut self, tag: u8, a: u32, b: u32, c: u32) -> u32 {
+        if (self.nhc_n + 1) * 2 > self.nhc.len() {
+            self.node_grow();
+        }
+        let c = if tag == N_APP { 0 } else { c };
+        let msk = self.nhc.len() - 1;
+        let mut i = (Self::node_hash(tag, a, b, c) >> (64 - self.nhc_bits)) as usize;
+        loop {
+            let id = unsafe { *self.nhc.get_unchecked(i) };
+            if id == 0 {
+                self.nhc_slot = i;
+                return 0;
+            }
+            let n = unsafe { self.nd.get_unchecked(id as usize) };
+            if n.a == a && n.b == b && n.tag == tag && (tag == N_APP || n.c == c) {
+                return id;
+            }
+            i = (i + 1) & msk;
+        }
+    }
+    #[inline(always)]
+    pub fn node_ins(&mut self, id: u32) {
+        self.nhc[self.nhc_slot] = id;
+        self.nhc_n += 1;
+    }
+    #[cold]
+    #[inline(never)]
+    fn node_grow(&mut self) {
+        let old = std::mem::replace(&mut self.nhc, vec![0; 2usize << self.nhc_bits]);
+        self.nhc_bits += 1;
+        let msk = self.nhc.len() - 1;
+        for id in old {
+            if id != 0 {
+                let n = self.nd[id as usize];
+                let c = if n.tag == N_APP { 0 } else { n.c };
+                let mut i = (Self::node_hash(n.tag, n.a, n.b, c) >> (64 - self.nhc_bits)) as usize;
+                while self.nhc[i] != 0 {
+                    i = (i + 1) & msk;
+                }
+                self.nhc[i] = id;
+            }
+        }
+    }
     pub fn push_node(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mut mask: u64) -> u32 {
         if rng <= 63 {
             mask &= (1u64 << rng) - 1;
         }
+        if self.hc && self.fe_mode {
+            let id = self.node_find(tag, a, b, c);
+            if id != 0 {
+                return id;
+            }
+        }
+        let r = self.push_node_new(tag, a, b, c, flags, rng, mask);
+        if self.hc && self.fe_mode {
+            self.node_ins(r);
+        }
+        r
+    }
+    fn push_node_new(&mut self, tag: u8, a: u32, b: u32, c: u32, flags: u8, rng: u32, mask: u64) -> u32 {
         cnt!(self, nodes);
         let c = if tag == N_APP {
             // an application node carries the node at the head of its spine
@@ -1906,7 +2140,14 @@ impl Nm {
                 if (m >> i) & 1 == 0 {
                     return 0;
                 }
-                let pos = (((m & LOW63) >> i) >> 1).count_ones();
+                if STATS {
+                    PCS[0] += 1;
+                    PCS[1] += (((m & LOW63) >> i) >> 1).count_ones() as u64;
+                    PCS[2] += (m & ((1u64 << i) - 1)).count_ones() as u64;
+                    PCS[4 + (i as usize).min(15)] += 1;
+                    PCS[20 + ((m & LOW63).count_ones() as usize).min(15)] += 1;
+                }
+                let pos = if FRORD { popc(m & ((1u64 << i) - 1)) } else { popc(((m & LOW63) >> i) >> 1) };
                 *p.add(FH + pos as usize)
             }
         } else {
@@ -2038,7 +2279,7 @@ impl Nm {
         if m & OVF != 0 {
             far = sfar;
             if off == 1 {
-                let v62 = if (sm >> 62) & 1 != 0 { self.fw[su + FH] } else { 0 };
+                let v62 = if (sm >> 62) & 1 != 0 { self.fw[su + FH + if FRORD { self.fw[su + 5] as usize - 1 } else { 0 }] } else { 0 };
                 if v62 != 0 || sfar != 0 {
                     far = self.far_cons(v62, sfar);
                 }
@@ -2069,25 +2310,56 @@ impl Nm {
             let dst = base.add(o + FH);
             let sp = base.add(su + FH) as *const u32;
             let mut t = take;
+            if FRORD && extra {
+                *dst.add(k) = pv;
+                h = Self::fr_h1(h, pv);
+                k += 1;
+            }
             if t == sm63 {
                 let cnt = *base.add(su + 5) as usize;
-                while k < cnt {
-                    let v = *sp.add(k);
+                let k0 = k;
+                while k - k0 < cnt {
+                    let v = *sp.add(k - k0);
                     *dst.add(k) = v;
                     h = Self::fr_h1(h, v);
                     k += 1;
+                }
+                cnt!(self, pc_copy_all);
+            } else if FRORD {
+                // ascending walk of the source mask: no rank query, no leading-zero count
+                let mut sm = sm63;
+                let mut pos = 0usize;
+                while t != 0 {
+                    let b = t & t.wrapping_neg();
+                    t ^= b;
+                    loop {
+                        let sb = sm & sm.wrapping_neg();
+                        sm ^= sb;
+                        if sb == b {
+                            break;
+                        }
+                        pos += 1;
+                        cnt!(self, pc_skip);
+                    }
+                    let v = *sp.add(pos);
+                    pos += 1;
+                    *dst.add(k) = v;
+                    h = Self::fr_h1(h, v);
+                    k += 1;
+                    cnt!(self, pc_copy);
                 }
             } else {
                 while t != 0 {
-                    let i = 63 - t.leading_zeros();
+                    let i = hibit(t);
                     t ^= 1u64 << i;
-                    let v = *sp.add(((sm63 >> i) >> 1).count_ones() as usize);
+                    let v = *sp.add(popc((sm63 >> i) >> 1) as usize);
                     *dst.add(k) = v;
                     h = Self::fr_h1(h, v);
                     k += 1;
+                    cnt!(self, pc_copy);
                 }
             }
-            if extra {
+            if !FRORD && extra {
                 *dst.add(k) = pv;
                 h = Self::fr_h1(h, pv);
                 k += 1;
@@ -2182,6 +2454,51 @@ impl Nm {
             let dst = base.add(o + FH);
             let sp = base.add(su + FH) as *const u32;
             let mut t = take;
+            if FRORD {
+                let kk = k.min(63);
+                for i in 0..kk {
+                    if (low >> i) & 1 != 0 {
+                        let v = pend[k - 1 - i];
+                        if v == 0 {
+                            return Err(internal("nm: skipped binding is used"));
+                        }
+                        *dst.add(n) = v;
+                        h = Self::fr_h1(h, v);
+                        n += 1;
+                    }
+                }
+                if t == sm63 {
+                    let cnt = *base.add(su + 5) as usize;
+                    let n0 = n;
+                    while n - n0 < cnt {
+                        let v = *sp.add(n - n0);
+                        *dst.add(n) = v;
+                        h = Self::fr_h1(h, v);
+                        n += 1;
+                    }
+                } else {
+                    let mut sm = sm63;
+                    let mut pos = 0usize;
+                    while t != 0 {
+                        let b = t & t.wrapping_neg();
+                        t ^= b;
+                        loop {
+                            let sb = sm & sm.wrapping_neg();
+                            sm ^= sb;
+                            if sb == b {
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        let v = *sp.add(pos);
+                        pos += 1;
+                        *dst.add(n) = v;
+                        h = Self::fr_h1(h, v);
+                        n += 1;
+                    }
+                }
+                return Ok(self.fr_commit(o, n, inst, fm, 0, h));
+            }
             if t == sm63 {
                 let cnt = *base.add(su + 5) as usize;
                 while n < cnt {
@@ -2192,9 +2509,9 @@ impl Nm {
                 }
             } else {
                 while t != 0 {
-                    let i = 63 - t.leading_zeros();
+                    let i = hibit(t);
                     t ^= 1u64 << i;
-                    let v = *sp.add(((sm63 >> i) >> 1).count_ones() as usize);
+                    let v = *sp.add(popc((sm63 >> i) >> 1) as usize);
                     *dst.add(n) = v;
                     h = Self::fr_h1(h, v);
                     n += 1;
@@ -2202,7 +2519,7 @@ impl Nm {
             }
             let mut l = low;
             while l != 0 {
-                let i = (63 - l.leading_zeros()) as usize;
+                let i = hibit(l) as usize;
                 l ^= 1u64 << i;
                 let v = pend[k - 1 - i];
                 if v == 0 {
@@ -2217,6 +2534,9 @@ impl Nm {
     }
     #[inline(never)]
     fn fr_make_notrim(&mut self, src: u32, mut m: u64, lp: bool, push: u8, pv: u32) -> R<u32> {
+        if FRORD {
+            return Err(internal("nm: NM_TRIM=0 is not available in the ascending-frame build"));
+        }
         let sm = self.fr_mask(src);
         let su = src as usize;
         let sinst = self.fw[su];
@@ -2252,7 +2572,7 @@ impl Nm {
         buf.clear();
         let mut bits = m & LOW63;
         while bits != 0 {
-            let i = 63 - bits.leading_zeros();
+            let i = hibit(bits);
             bits &= !(1u64 << i);
             let v = if off == 1 && i == 0 {
                 if push == 1 {
@@ -2297,9 +2617,20 @@ impl Nm {
         }
         let mut buf = std::mem::take(&mut self.fbuf);
         buf.clear();
-        let mut bits = m & LOW63;
+        if FRORD {
+            for i in 0..63usize {
+                if (m >> i) & 1 != 0 {
+                    if i >= len {
+                        m &= !(1u64 << i);
+                    } else {
+                        buf.push(vs[len - 1 - i]);
+                    }
+                }
+            }
+        }
+        let mut bits = if FRORD { 0 } else { m & LOW63 };
         while bits != 0 {
-            let i = (63 - bits.leading_zeros()) as usize;
+            let i = hibit(bits) as usize;
             bits &= !(1u64 << i);
             if i >= len {
                 m &= !(1u64 << i);
@@ -2725,6 +3056,7 @@ impl Nm {
     }
     #[inline(never)]
     pub fn eval_c(&mut self, n: u32, env: u32) -> R<u32> {
+        dep!(self, 0);
         let nd = self.nd[n as usize];
         match nd.tag {
             N_BVAR => {
@@ -2909,6 +3241,7 @@ impl Nm {
     /// Application of `f` to `args` in order: thunk heads are forced (whnf-core), beta fires
     /// (several binders at once when the lambda nodes are nested), arguments stay as they are.
     pub fn apply_all(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
+        dep!(self, 0);
         let n = args.len();
         let mut i = 0usize;
         while i < n {

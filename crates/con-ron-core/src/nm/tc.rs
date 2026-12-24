@@ -15,6 +15,8 @@ pub const TYF: u8 = 7;
 /// `NM_IOGRADE` bits: where the cheap ("io") grade of inference is used.
 pub const IO_BETA: u8 = 1; // the body of an applied lambda, typed with the argument bound
 pub const IO_VAL: u8 = 2; // the type of a value asked by conversion, the rescues, the guard rows, a bound variable
+pub const IO_PRV: u8 = 8; // round 8: the sites where the PROVED machine uses the cheap grade (rescues, S7, guard rows; the is_proof filter)
+pub const IO_STRICT: u8 = 16; // round 8: the cheap grade as proved (no type at a lambda; a lambda/let-headed spine is reduced first; any other thunk head is an error)
 pub const IO_BODY: u8 = 4; // a lambda body under a fresh variable, typed again (check against a Pi, lambda congruence, eta)
 
 #[inline]
@@ -101,6 +103,16 @@ impl Nm {
                 return Ok(t);
             }
             self.pv[PV_LT_APP] += 1;
+            if self.sw_bsub {
+                // the body's FULL type at the canonical variable (a memo hit: the lambda was
+                // typed there), then the argument substituted for the variable in that type
+                let f2 = self.open(body, v.b, xc)?;
+                let saved = self.cheap;
+                self.cheap = false;
+                let t = self.infer(body, f2, true);
+                self.cheap = saved;
+                return self.subst(t?, xc, x);
+            }
             let f2 = self.open(body, v.b, x)?;
             return self.infer_at(body, f2, IO_BETA);
         }
@@ -190,6 +202,7 @@ impl Nm {
 
     /// The type of node `n` under `env`; `full` also checks every subterm.
     pub fn infer(&mut self, n: u32, env: u32, full: bool) -> R<u32> {
+        super::dep!(self, 1);
         let nd = self.nd[n as usize];
         match nd.tag {
             N_BVAR => {
@@ -225,6 +238,14 @@ impl Nm {
                     self.pv[PV_X_IONODE] += 1;
                 }
                 let t = match nd.tag {
+                    N_APP | N_LET if !full && self.io_strict => {
+                        let v = self.eval(n, f)?;
+                        self.infer_val_io(v)?
+                    }
+                    N_LAM if !full && self.io_strict => {
+                        self.pv[PV_IO_ERR] += 1;
+                        return Err(inv(&M_FN));
+                    }
                     N_APP => self.infer_app(n, f, full)?,
                     N_LAM => {
                         if full {
@@ -288,7 +309,7 @@ impl Nm {
     pub fn check_arg(&mut self, a: u32, f: u32, ta: u32, d: u32) -> R<()> {
         if ta != d {
             let saved = self.eager;
-            if self.is_eager_node(a) && (!self.sw_cp || self.sw_xr & super::cp::XR_PROBE != 0) {
+            if self.is_eager_node(a) && (!self.sw_cp || self.sw_xr & super::cp::XR_EAGER != 0) {
                 self.pv[PV_X_EAGER] += 1;
                 self.eager = true;
             }
@@ -338,7 +359,14 @@ impl Nm {
         r
     }
     pub fn check_lam_x(&mut self, svd: u32, w: u32, a: u32) -> R<bool> {
+        super::dep!(self, 1);
         self.pv[PV_CHK_LAM] += 1;
+        if self.sw_chkp && self.sw_chkmemo {
+            let r = self.chkm.get(((w as u64) << 32) | a as u64);
+            if r != 0 {
+                return Ok(r & 1 == 1);
+            }
+        }
         let wa = if self.tag(a) == V_PI {
             a
         } else if self.tag(a) == V_LAMTY {
@@ -357,12 +385,12 @@ impl Nm {
             return Ok(false);
         }
         let wv = self.vals[w as usize];
-        let lvl = svd.max(self.vd(a)).max(wv.vd);
+        let lvl = if self.sw_chkp { self.vd(a).max(wv.vd) } else { svd.max(self.vd(a)).max(wv.vd) };
         if lvl != wv.vd {
             self.pv[PV_CHK_DEEP] += 1;
         }
-        let key = ((w as u64) << 32) | wa as u64;
-        if self.sw_chkmemo {
+        let key = ((w as u64) << 32) | if self.sw_chkp { a } else { wa } as u64;
+        if self.sw_chkmemo && !self.sw_chkp {
             let r = self.chkm.get(key);
             if r != 0 && (r >> 1) <= lvl {
                 return Ok(r & 1 == 1);
@@ -638,7 +666,7 @@ impl Nm {
                 k -= 1;
             }
             for d in rows {
-                let td = self.infer_val(d)?;
+                let td = self.infer_val_p(d)?;
                 let w = self.whnf(td)?;
                 if self.tag(w) != V_SORT {
                     return Err(inv(&M_SORT));
@@ -685,6 +713,20 @@ impl Nm {
         }
         Ok(())
     }
+    /// `infer_val` at a site where the proved machine itself uses the cheap grade.
+    #[inline]
+    pub fn infer_val_p(&mut self, v: u32) -> R<u32> {
+        if self.cheap {
+            self.infer_val_io(v)
+        } else if self.sw_io & (IO_VAL | IO_PRV) != 0 {
+            self.cheap = true;
+            let r = self.infer_val_io(v);
+            self.cheap = false;
+            r
+        } else {
+            self.infer_val_full(v)
+        }
+    }
     #[inline]
     pub fn infer_val(&mut self, v: u32) -> R<u32> {
         if self.cheap {
@@ -714,6 +756,7 @@ impl Nm {
         }
     }
     pub fn infer_val_io(&mut self, v: u32) -> R<u32> {
+        super::dep!(self, 2);
         let m = self.vm[v as usize].ty;
         if m != 0 {
             cnt!(self, tyv_hit);
@@ -733,6 +776,40 @@ impl Nm {
             V_BYTES => self.bytes_type()?,
             V_CONST => self.const_type(x.a, x.b)?,
             V_VAR => x.b,
+            V_LAM if self.io_strict => {
+                self.pv[PV_IO_ERR] += 1;
+                if self.pv[PV_IO_ERR] <= 3 && self.sw_stats {
+                    eprintln!("NMIOERR lambda value {} ; ctx: {}", self.show(v, 3), std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("nm::")).take(14).map(|l| l.trim().rsplit("::").next().unwrap_or("").to_string()).collect::<Vec<_>>().join(" < "));
+                }
+                return Err(inv(&M_FN));
+            }
+            V_THUNK if self.io_strict => {
+                // inferIOStep: the spine's head VALUE decides
+                let mut h = x.a;
+                while self.nd[h as usize].tag == N_APP {
+                    h = self.nd[h as usize].a;
+                }
+                let red = if h == x.a {
+                    self.nd[h as usize].tag == N_LET
+                } else {
+                    let hv = self.eval(h, x.b)?;
+                    let hx = self.vals[hv as usize];
+                    // F2 (bit 32, a repair proposed to the proof side): any thunk at the head is forced by the cheap whnf_core
+                    hx.tag == V_LAM || (hx.tag == V_THUNK && (self.sw_io & 32 != 0 || self.nd[hx.a as usize].tag == N_LET))
+                };
+                if !red {
+                    self.pv[PV_IO_ERR + 1] += 1;
+                    if self.pv[PV_IO_ERR + 1] <= 3 && self.sw_stats {
+                        eprintln!("NMIOERR thunk head {} ; ctx: {}", self.show(v, 3), std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("nm::")).take(14).map(|l| l.trim().rsplit("::").next().unwrap_or("").to_string()).collect::<Vec<_>>().join(" < "));
+                    }
+                    return Err(inv(&M_FN));
+                }
+                let r = self.whnf_core(v, true)?;
+                if r == v {
+                    return Err(internal("nm: a redex that does not move"));
+                }
+                self.infer_val_io(r)?
+            }
             V_LAM => self.intern(V_LAMTY, x.a, x.b, 0),
             V_PI | V_THUNK => self.infer(x.a, x.b, false)?,
             V_LAMTY => {
@@ -773,6 +850,7 @@ impl Nm {
         r
     }
     pub fn infer_val_full_x(&mut self, v: u32) -> R<u32> {
+        super::dep!(self, 2);
         let x = self.vals[v as usize];
         if x.flags & VF_FULL != 0 {
             let m = self.vm[v as usize].ty;
@@ -1110,6 +1188,19 @@ impl Nm {
         self.zstrict = saved;
         r
     }
+    /// `propTypeM`: by the FULL type of `t`.
+    pub fn is_prop_type_full(&mut self, t: u32) -> R<bool> {
+        let tt = self.infer_val_full(t)?;
+        if self.tag(tt) == V_LAMTY {
+            return Ok(false);
+        }
+        let w = self.whnf(tt)?;
+        if self.tag(w) != V_SORT {
+            return Ok(false);
+        }
+        let l = self.vals[w as usize].a;
+        Ok(self.lv_eq(l, 0))
+    }
     pub fn is_prop_type(&mut self, t: u32) -> R<bool> {
         let tt = self.infer_val(t)?;
         let w = self.whnf(tt)?;
@@ -1127,6 +1218,18 @@ impl Nm {
         }
         if self.sw_xr & super::cp::XR_PFILTER != 0 && self.sw_io != 0 {
             // the cheap grade as a filter: "not a proof" carries no claim; a "proof" is then backed by the full rows
+            if self.io_strict && self.tag(v) == V_LAM {
+                self.vals[v as usize].flags |= VF_PRF;
+                return Ok(false);
+            }
+            // F1 (NM_IOGRADE bit 32, a repair proposed to the proof side): the filter looks at
+            // the cheap whnf_core of the subject, so a beta-redex that is a lambda answers "no"
+            let v0 = v;
+            let v = if self.sw_io & 32 != 0 { self.whnf_core(v, true)? } else { v };
+            if self.sw_io & 32 != 0 && self.tag(v) == V_LAM {
+                self.vals[v0 as usize].flags |= VF_PRF;
+                return Ok(false);
+            }
             let saved = self.cheap;
             self.cheap = true;
             let r = match self.infer_val_io(v) {
@@ -1135,6 +1238,7 @@ impl Nm {
                 Err(e) => Err(e),
             };
             self.cheap = saved;
+            let v = v0;
             if !r? {
                 self.vals[v as usize].flags |= VF_PRF;
                 return Ok(false);
@@ -1178,6 +1282,7 @@ impl Nm {
         Ok(self.lv_eq(l, 0))
     }
     pub fn is_proof(&mut self, v: u32) -> R<bool> {
+        super::dep!(self, 6);
         if self.sw_proved && self.sw_pfull {
             if self.sw_pclass != 0 {
                 match self.fast_class(v)? {
@@ -1370,6 +1475,19 @@ impl Nm {
         }
         cnt!(self, same_try);
         for (p, q) in pend {
+            if self.sw_samep {
+                // provable form: both entries typed at the full grade, then the unconditional comparison
+                self.infer_val_full(p)?;
+                self.infer_val_full(q)?;
+                let saved = self.cu_full;
+                self.cu_full = true;
+                let r = self.conv_u(p, q);
+                self.cu_full = saved;
+                if !r? {
+                    return Ok(false);
+                }
+                continue;
+            }
             if !self.sw_sameh {
                 if !self.conv_t(p, q, 0)? {
                     return Ok(false);
@@ -2036,7 +2154,8 @@ impl Nm {
                 return Ok(false);
             }
             let d = self.pi_dom(tele)?;
-            if !(self.is_prop_type(d)? || self.unit_like(d, fuel - 1)?) {
+            let pt = if self.sw_cp && self.sw_xr & super::cp::XR_OLDETA == 0 { self.is_prop_type_full(d)? } else { self.is_prop_type(d)? };
+            if !(pt || self.unit_like(d, fuel - 1)?) {
                 return Ok(false);
             }
             let x = self.fresh(self.vd(tele), d);
@@ -2045,6 +2164,19 @@ impl Nm {
         Ok(true)
     }
 
+    /// `unitRule` (S8 as proved): with a type, `unit_like` of it; without, the full type of
+    /// `a`, `unit_like`, and `b` CHECKED against it.
+    pub fn unit_rule(&mut self, a: u32, b: u32, ty: u32) -> R<bool> {
+        if ty != 0 {
+            return self.unit_like(ty, 64);
+        }
+        let ta = self.infer_val_full(a)?;
+        if self.tag(ta) == V_LAMTY || !self.unit_like(ta, 64)? {
+            return Ok(false);
+        }
+        let tb = self.infer_val_full(b)?;
+        self.check_ty(self.vd(b), tb, ta)
+    }
     pub fn try_unit(&mut self, a: u32, b: u32) -> R<bool> {
         let ta = self.infer_val(a)?;
         let wta = self.whnf(ta)?;

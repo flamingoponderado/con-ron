@@ -90,7 +90,16 @@ impl Nm {
         if x == xc || x == 0 {
             return Ok(t);
         }
-        self.subst(t, xc, x)
+        if self.sw_subst != 0 {
+            // 2 (default): pure substitution, raw spines below the root (variant A)
+            // 1: round-5 rule (reduces inside arguments; not provable; measurement only)
+            return self.subst(t, xc, x);
+        }
+        // 0 (variant B): no substitution on values.  The type of the body with the argument bound
+        // is inferred again (memo `tyt` on (frame, node)); nothing is reduced.
+        cnt!(self, substs);
+        let f2 = self.open(body, v.b, x)?;
+        self.infer(body, f2, false)
     }
     fn nat_type(&mut self) -> R<u32> {
         if !self.fe().nat_lit {
@@ -181,7 +190,7 @@ impl Nm {
             N_STR => self.str_type(),
             N_BYTES => self.bytes_type(),
             _ => {
-                let f = self.fr_make(env, self.nmask[n as usize], nd.flags & NF_LP != 0, 0, 0)?;
+                let f = self.fr_make(env, self.nmask.g(n as usize), nd.flags & NF_LP != 0, 0, 0)?;
                 let key = ((f as u64) << 32) | n as u64;
                 let r = self.tyt.get(key);
                 if r != 0 && (r & 1 == 1 || !full) {
@@ -281,7 +290,7 @@ impl Nm {
         }
         let wv = self.vals[w as usize];
         let body = self.nd[wv.a as usize].b;
-        let va = if self.nmask[body as usize] & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
+        let va = if self.nmask.g(body as usize) & 1 == 0 && self.sw_trim { 0 } else { self.eval(a, f)? };
         self.pi_cod(w, va)
     }
     /// The type of the application spine `n` under `f`.  The function type is walked as a
@@ -317,7 +326,7 @@ impl Nm {
             let a = if cnt <= 16 { buf[cnt - 1 - i] } else { big[cnt - 1 - i] };
             if tel {
                 let x = self.nd[pn as usize];
-                if x.tag != N_PI || self.nmask[x.b as usize] & OVF != 0 || pk >= 16 {
+                if x.tag != N_PI || self.nmask.g(x.b as usize) & OVF != 0 || pk >= 16 {
                     cnt!(self, tel_mat);
                     t = self.eval_n(pn, pf, &pbuf[..pk])?;
                     tel = false;
@@ -328,7 +337,7 @@ impl Nm {
                 if self.sw_tel && self.sw_trim {
                     w = self.ensure_pi(t)?;
                     let wv = self.vals[w as usize];
-                    if wv.tag == V_PI && self.nmask[wv.a as usize] & OVF == 0 && self.nmask[self.nd[wv.a as usize].b as usize] & OVF == 0 {
+                    if wv.tag == V_PI && self.nmask.g(wv.a as usize) & OVF == 0 && self.nmask.g(self.nd[wv.a as usize].b as usize) & OVF == 0 {
                         tel = true;
                         pn = wv.a;
                         pf = wv.b;
@@ -347,7 +356,7 @@ impl Nm {
                 let d = self.eval_n(x.a, pf, &pbuf[..pk])?;
                 self.check_arg(a, ta, d)?;
             }
-            let va = if self.nmask[x.b as usize] & 1 == 0 { 0 } else { self.eval(a, f)? };
+            let va = if self.nmask.g(x.b as usize) & 1 == 0 { 0 } else { self.eval(a, f)? };
             pbuf[pk] = va;
             pk += 1;
             pn = x.b;
@@ -392,7 +401,7 @@ impl Nm {
         let mut vs = self.args_of(te);
         vs.push(subj);
         let inst = self.inst_mk(tlps, hv.b);
-        let fr = self.fr_build(inst, &vs, self.nmask[body as usize], self.lp(body))?;
+        let fr = self.fr_build(inst, &vs, self.nmask.g(body as usize), self.lp(body))?;
         self.eval(body, fr)
     }
 
@@ -472,7 +481,7 @@ impl Nm {
                 }
                 let v = self.vals[ct as usize];
                 let body = self.nd[v.a as usize].b;
-                if self.nmask[body as usize] & 1 != 0 {
+                if self.nmask.g(body as usize) & 1 != 0 {
                     rows.push(d);
                 }
                 let x = self.fresh(self.vd(ct), d);
@@ -504,13 +513,13 @@ impl Nm {
         while i < n {
             let w = self.ensure_pi(*t)?;
             let wv = self.vals[w as usize];
-            if self.sw_tel && self.sw_trim && wv.tag == V_PI && self.nmask[wv.a as usize] & OVF == 0 {
+            if self.sw_tel && self.sw_trim && wv.tag == V_PI && self.nmask.g(wv.a as usize) & OVF == 0 {
                 // walk the Pi nodes while they last
                 let mut pn = wv.a;
                 let mut j = 0usize;
                 loop {
                     let x = self.nd[pn as usize];
-                    if x.tag != N_PI || i + j >= n || self.nmask[x.b as usize] & OVF != 0 {
+                    if x.tag != N_PI || i + j >= n || self.nmask.g(x.b as usize) & OVF != 0 {
                         break;
                     }
                     pn = x.b;
@@ -1000,6 +1009,12 @@ impl Nm {
             eprintln!("NMT{:w$}-> {:?}", "", r.as_ref().ok(), w = self.tdepth);
         }
         let r = r?;
+        // round 6: a lambda's type is a "type value" only: it never enters the union-find
+        // (NM_LTX=1); with NM_LTX=2 it is no key of the pair caches either
+        let lt = self.sw_ltx != 0 && (self.tag(a) == V_LAMTY || self.tag(b) == V_LAMTY);
+        if lt && self.sw_ltx == 2 {
+            return Ok(r);
+        }
         if r {
             cnt!(self, conv_true);
             if p != 2 {
@@ -1015,7 +1030,7 @@ impl Nm {
             } else {
                 cnt!(self, pos_noup);
             }
-            if self.sw_uf == 2 || (self.sw_uf == 1 && fl & UP != 0 && closed) {
+            if !lt && (self.sw_uf == 2 || (self.sw_uf == 1 && fl & UP != 0 && closed)) {
                 self.union(a, b);
             }
         } else {

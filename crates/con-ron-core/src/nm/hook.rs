@@ -228,6 +228,10 @@ pub fn thm_is_prop(pers: &PersTier, st: &mut AState, fe: &IFEnv, cv: &IConstantV
 pub fn report() {
     kind_report();
     let m = nm();
+    if m.sw_check {
+        m.check_region();
+        eprintln!("NMCHK lamty: frame={} far={} spine_head={} spine_arg={} var_type={} proj_subject={} union_find={} | raw_spines={}", m.chk[0], m.chk[1], m.chk[2], m.chk[3], m.chk[4], m.chk[5], m.chk[6], m.chk[7]);
+    }
     if !m.sw_stats {
         return;
     }

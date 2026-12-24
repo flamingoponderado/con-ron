@@ -565,7 +565,8 @@ impl Fe {
             mask &= (1u64 << rng) - 1;
         }
         m.nd.push(Node { a, b, c, tag, flags, rng: rng.min(65535) as u16 });
-        m.nmask.push(mask);
+        // a and b are child nodes for every tag this builder is called with (app, binder, let)
+        m.nmask.push_from(mask, a as usize, b as usize);
         m.nps.push(ps);
         self.n_ie += 1;
     }
@@ -573,7 +574,7 @@ impl Fe {
     fn add_app(&mut self, f: u32, a: u32) {
         let m = self.m();
         let (nf, na) = (m.nd[f as usize], m.nd[a as usize]);
-        let mask = m.nmask[f as usize] | m.nmask[a as usize];
+        let mask = m.nmask.g(f as usize) | m.nmask.g(a as usize);
         let ps = self.pun(m.nps[f as usize], m.nps[a as usize]);
         let fl = ((nf.flags | na.flags) & NF_LP) | (nf.flags & na.flags & NF_OK);
         let hd = if nf.tag == N_APP { nf.c } else { f };
@@ -583,7 +584,7 @@ impl Fe {
     fn add_bind(&mut self, tag: u8, t: u32, b: u32) {
         let m = self.m();
         let (nt, nb) = (m.nd[t as usize], m.nd[b as usize]);
-        let mask = m.nmask[t as usize] | Nm::shift_down(m.nmask[b as usize]);
+        let mask = m.nmask.g(t as usize) | Nm::shift_down(m.nmask.g(b as usize));
         let ps = self.pun(m.nps[t as usize], m.nps[b as usize]);
         let fl = ((nt.flags | nb.flags) & NF_LP) | (nt.flags & nb.flags & NF_OK);
         self.push(tag, t, b, 0, fl, (nt.rng as u32).max(rng_dec(nb.rng)), mask, ps);
@@ -591,7 +592,7 @@ impl Fe {
     fn add_let(&mut self, t: u32, v: u32, b: u32) {
         let m = self.m();
         let (nt, nv, nb) = (m.nd[t as usize], m.nd[v as usize], m.nd[b as usize]);
-        let mask = m.nmask[t as usize] | m.nmask[v as usize] | Nm::shift_down(m.nmask[b as usize]);
+        let mask = m.nmask.g(t as usize) | m.nmask.g(v as usize) | Nm::shift_down(m.nmask.g(b as usize));
         let p1 = self.pun(m.nps[t as usize], m.nps[v as usize]);
         let ps = self.pun(p1, m.nps[b as usize]);
         let fl = ((nt.flags | nv.flags | nb.flags) & NF_LP) | (nt.flags & nv.flags & nb.flags & NF_OK);
@@ -641,7 +642,7 @@ impl Fe {
         if nx.flags & NF_OK != 0 && self.declared(c) {
             f |= NF_OK;
         }
-        let (mask, ps) = (m.nmask[x as usize], m.nps[x as usize]);
+        let (mask, ps) = (m.nmask.g(x as usize), m.nps[x as usize]);
         self.push(N_PROJ, c, x, idx, f, nx.rng as u32, mask, ps);
     }
     fn add_lit(&mut self, l: &kexpr::Literal) {
@@ -1600,7 +1601,7 @@ impl Fe {
         e("psets", self.psets.len() as u64);
         e("rt_nodes", m.rt_next as u64);
         e("B_nodes", (m.nd.capacity() * 16) as u64);
-        e("B_nmask", (m.nmask.capacity() * 8) as u64);
+        e("B_nmask", (m.nmask.bytes()) as u64);
         e("B_nps", (m.nps.capacity() * 2) as u64);
         e("B_name_tabs", (self.ncid.capacity() * 4 + self.sd.names.dense.capacity() * 4) as u64);
         e("B_cinfo", (m.cinfo.capacity() * std::mem::size_of::<CInfo>()) as u64);
@@ -1613,6 +1614,43 @@ impl Fe {
         e("cr_expr_nodes", ar.node_count(pers) as u64);
         e("cr_name_nodes", ar.ns().node_count(pers) as u64);
         e("cr_level_nodes", ar.ls().node_count(pers) as u64);
+        let mb = |s: &str, v: usize| eprintln!("NMMEM {:<22} {:>8.1} MB", s, v as f64 / 1048576.0);
+        let persist = m.nd.capacity() * 16 + m.nmask.bytes() + m.nps.capacity() * 2;
+        mb("nodes+masks+nps", persist);
+        mb("cinfo", m.cinfo.capacity() * std::mem::size_of::<CInfo>());
+        mb("levels+lists", m.lv.capacity() * 12 + m.ll.capacity() * 4 + m.ll_idx.capacity() * 12 + m.linst_memo.bytes() + m.lsinst_memo.bytes() + m.inst_tab.bytes());
+        mb("fe index tabs", self.ncid.capacity() * 4 + self.sd.names.dense.capacity() * 4 + self.lvl.capacity() * 4 + self.ll1.capacity() * 4 + self.conv.capacity() * 12);
+        mb("region vals+vm", m.vals.capacity() * 24 + m.vm.capacity() * 16);
+        mb("region sp", m.sp.capacity() * 4);
+        mb("region vt", m.vt.bytes());
+        mb("region fw", m.fw.capacity() * 4);
+        mb("region ft", m.ft.bytes());
+        mb("region ev", m.ev.bytes());
+        mb("region tyt", m.tyt.bytes());
+        mb("region pos+neg+spf", m.pos.bytes() + m.neg.bytes() + m.spf.bytes() + m.guard_ok.bytes());
+        mb("region org+red", m.org.capacity() * 8 + m.red.capacity() * 4);
+        mb("region frc+lc+cval", m.frc.capacity() * 24 + m.lc.capacity() * 16 + m.cval.capacity() * 4);
+        mb("region far", m.fc.capacity() * 4 + m.far_tab.bytes());
+        if std::env::var_os("NM_RNGHIST").is_some() {
+            let mut h = [0u64; 6];
+            let mut nz16 = 0u64;
+            let mut nz8 = 0u64;
+            for (i, x) in m.nd.iter().enumerate() {
+                let k = match x.rng { 0 => 0, 1..=8 => 1, 9..=16 => 2, 17..=32 => 3, 33..=63 => 4, _ => 5 };
+                h[k] += 1;
+                let mk = m.nmask.g(i);
+                if mk >> 16 != 0 { nz16 += 1; }
+                if mk >> 8 != 0 { nz8 += 1; }
+            }
+            eprintln!("NMMEM rng hist 0/1-8/9-16/17-32/33-63/64+: {:?} mask>16bit: {} mask>8bit: {}", h, nz16, nz8);
+            eprintln!("NMMEM wide masks {}", m.nmask.wide.len());
+            eprintln!("NMMEM linst_memo n={} lsinst_memo n={} inst_tab n={} insts={}", m.linst_memo.n, m.lsinst_memo.n, m.inst_tab.n, m.insts.len());
+        }
+        if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
+            for l in st.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM") || l.starts_with("RssAnon") || l.starts_with("RssFile")) {
+                eprintln!("NMMEM {}", l);
+            }
+        }
         e("I_decl_total", s.i_decl);
         e("I_frontdoor", s.i_fd);
         e("I_nm", s.i_nm);

@@ -105,6 +105,9 @@ impl Nm {
                             Ok(None)
                         }
                     }
+                    // a raw spine (built by `subst` below the root of a type, or an extension
+                    // of one): forced here, at a head, like a thunk
+                    V_LAM | V_THUNK => Ok(Some(self.reapply(v.head, cur)?)),
                     V_PROJ => {
                         let hp = self.whnf_core(v.head, true)?;
                         if hp != v.head {
@@ -1011,7 +1014,7 @@ impl Nm {
                     }
                     for k in 0..cnp as usize {
                         let pn = self.pin_pool[rl.pin_off as usize + k];
-                        let fr = self.fr_build(inst, &args[0..rp as usize], self.nmask[pn as usize], self.lp(pn))?;
+                        let fr = self.fr_build(inst, &args[0..rp as usize], self.nmask.g(pn as usize), self.lp(pn))?;
                         let pv = self.eval(pn, fr)?;
                         if !self.conv(margs[k], pv)? {
                             return Ok(None);
@@ -1067,7 +1070,7 @@ impl Nm {
         let mut vs: Vec<u32> = Vec::with_capacity(rp as usize + rl.nfields as usize);
         vs.extend_from_slice(&args[0..rp as usize]);
         vs.extend_from_slice(&margs[cnp as usize..]);
-        let fr = self.fr_build(inst, &vs, self.nmask[rl.body as usize], self.lp(rl.body))?;
+        let fr = self.fr_build(inst, &vs, self.nmask.g(rl.body as usize), self.lp(rl.body))?;
         let mut r = self.eval(rl.body, fr)?;
         if na > mi + 1 {
             r = self.apply_all(r, &all[(mi + 1) as usize..])?;

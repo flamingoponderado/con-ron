@@ -2708,7 +2708,8 @@ impl Nm {
         if self.sw_bsub {
             // substV as proved (PROOF-ARCH 17.1): pure at the root too; the `vd <= l` shortcut
             // and the per-call memo are refinements of the pure function
-            return self.subst_go(v, x, a, l, &mut memo);
+            // (round 9: the occurrence test is by LEVEL, as proved: `substm` with one pair)
+            return self.substm_go(v, &[(l, a)], l, &mut memo);
         }
         if self.sw_subst == 2 {
             // variant A: beta only at the root (the head of the type); below it a spine whose
